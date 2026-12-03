@@ -587,3 +587,34 @@
 "Login to System Stats to see your devices" = "Login to System Stats to see your devices";
 "Monitor HTTP, ICMP and custom endpoints" = "Monitor HTTP, ICMP and custom endpoints";
 "Monitor and control your Macs from anywhere. Sign in to your System Stats account to see all your devices and hosts in one place." = "Monitor and control your Macs from anywhere. Sign in to your System Stats account to see all your devices and hosts in one place.";
+
+// Direct Linux / Remote nodes
+"Direct" = "Direct";
+"Direct nodes" = "Direct nodes";
+"No direct nodes configured" = "No direct nodes configured";
+"Add Linux / Direct node" = "Add Linux / Direct node";
+"Add node" = "Add node";
+"Endpoint URL" = "Endpoint URL";
+"Bearer token" = "Bearer token";
+"Optional Bearer token" = "Optional Bearer token";
+"Group" = "Group";
+"Test" = "Test";
+"Testing..." = "Testing...";
+"Connected" = "Connected";
+"Saved" = "Saved";
+"Edit" = "Edit";
+"Delete" = "Delete";
+"Invalid endpoint URL" = "Invalid endpoint URL";
+"Authentication failed (check Bearer token)" = "Authentication failed (check Bearer token)";
+"Server returned HTTP" = "Server returned HTTP";
+"Unexpected response from agent" = "Unexpected response from agent";
+"Linux Agent" = "Linux Agent";
+"Run LinuxAgent/install.sh on your Linux machine, or forward port 9108 over SSH (-L 9108:127.0.0.1:9108)." = "Run LinuxAgent/install.sh on your Linux machine, or forward port 9108 over SSH (-L 9108:127.0.0.1:9108).";
+"Sign in to System Stats or add a Direct Linux node in Settings" = "Sign in to System Stats or add a Direct Linux node in Settings";
+"Kernel" = "Kernel";
+"Load average" = "Load average";
+"Processes" = "Processes";
+"Breakdown" = "Breakdown";
+"Available" = "Available";
+"Cached" = "Cached";
+"I/O" = "I/O";

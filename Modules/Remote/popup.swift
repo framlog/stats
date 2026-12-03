@@ -47,6 +47,8 @@ internal enum RemoteItem {
 
 internal class Popup: PopupWrapper {
     internal var loadCallback: ((_ refreshMachines: Bool) -> Void)?
+    internal var directTargetProvider: ((String) -> DirectStreamTarget?)?
+    
     private var checkedAt: [String: String] = [:]
     private var metrics: [String: RemoteMachineUpdate] = [:]
     private var hostHistory: [String: GridChartData] = [:]
@@ -54,21 +56,33 @@ internal class Popup: PopupWrapper {
     
     private var groups: NSStackView = {
         let view = NSStackView()
-        view.spacing = Constants.Popup.spacing*2
+        view.spacing = Constants.Popup.spacing * 2
         view.orientation = .vertical
+        view.alignment = .width
         return view
     }()
     
     private var authorized: Bool = SystemStats.shared.isAuthorized
     private var snapshot: RemoteSnapshot?
     private var visible: Bool = false
-    private var streams: [[String]: RemoteMachineStream] = [:]
-    private var currentMachineIDs: [String] = []
+    private var cloudStreams: [[String]: RemoteMachineStream] = [:]
+    private var directStreams: [String: RemoteMachineStream] = [:]
+    private var currentCloudMachineIDs: [String] = []
+    private var currentDirectMachineIDs: [String] = []
+    
+    private var hasVisibleContent: Bool {
+        if self.authorized { return true }
+        if let snapshot = self.snapshot, !snapshot.machines.isEmpty || !snapshot.hosts.isEmpty {
+            return true
+        }
+        return RemoteNodeStore.shared.nodes().contains(where: { $0.enabled })
+    }
     
     public init(_ module: ModuleType) {
         super.init(module, frame: NSRect(x: 0, y: 0, width: Constants.Popup.width, height: 0))
         
         self.orientation = .vertical
+        self.alignment = .width
         self.distribution = .fill
         self.spacing = 0
         self.setClippingResistancePriority(.defaultLow, for: .vertical)
@@ -79,6 +93,7 @@ internal class Popup: PopupWrapper {
     }
     
     private func recalculateHeight() {
+        self.layoutSubtreeIfNeeded()
         let h = self.fittingSize.height
         if h > 0 && self.frame.size.height != h {
             self.setFrameSize(NSSize(width: self.frame.width, height: h))
@@ -87,8 +102,8 @@ internal class Popup: PopupWrapper {
     }
     
     public override func loadContent() {
-        self.loginPrompt = EmptyView(height: 60, msg: localizedString("Login to System Stats to see your devices"))
-        self.authorizationStatus(self.authorized)
+        self.loginPrompt = EmptyView(height: 70, msg: localizedString("Sign in to System Stats or add a Direct Linux node in Settings"))
+        self.updatePromptVisibility()
         if let snapshot = self.snapshot {
             self.render(snapshot)
         }
@@ -102,27 +117,30 @@ internal class Popup: PopupWrapper {
     public func authorizationStatus(_ status: Bool) {
         self.authorized = status
         if !status {
-            self.stopStreams()
-            self.snapshot = nil
-            self.currentMachineIDs = []
-            self.metrics.removeAll()
-            self.hostHistory.removeAll()
-            self.checkedAt.removeAll()
-            self.groups.subviews.forEach { $0.removeFromSuperview() }
+            self.stopCloudStreams()
+            self.currentCloudMachineIDs = []
         }
+        self.updatePromptVisibility()
+        if status && self.visible {
+            self.loadCallback?(false)
+        }
+        self.syncStreams()
+        self.recalculateHeight()
+    }
+    
+    private func updatePromptVisibility() {
         guard self.contentLoaded else { return }
-        if !status {
-            if let loginPrompt = self.loginPrompt {
+        if !self.hasVisibleContent {
+            if let loginPrompt = self.loginPrompt, loginPrompt.superview == nil {
                 self.addArrangedSubview(loginPrompt)
             }
             self.groups.removeFromSuperview()
         } else {
             self.loginPrompt?.removeFromSuperview()
-            self.addArrangedSubview(self.groups)
-            if self.visible { self.loadCallback?(false) }
-            self.syncStreams()
+            if self.groups.superview == nil {
+                self.addArrangedSubview(self.groups)
+            }
         }
-        self.recalculateHeight()
     }
     
     public override func appear() {
@@ -136,39 +154,70 @@ internal class Popup: PopupWrapper {
     public override func disappear() {
         super.disappear()
         self.visible = false
-        self.stopStreams()
+        self.stopAllStreams()
     }
     
     private func syncStreams() {
-        guard self.visible, self.authorized else { return }
-        let ids = self.currentMachineIDs
-        let limit = RemoteMachineStream.maxMachines
-        let batches = stride(from: 0, to: ids.count, by: limit).map { start in
-            Array(ids[start..<min(start + limit, ids.count)])
-        }
-        for (batch, stream) in self.streams where !batches.contains(batch) {
-            stream.stop()
-            self.streams.removeValue(forKey: batch)
+        guard self.visible else { return }
+        
+        // 1. System Stats cloud fleet SSE streams.
+        if self.authorized {
+            let ids = self.currentCloudMachineIDs
+            let limit = RemoteMachineStream.maxMachines
+            let batches = stride(from: 0, to: ids.count, by: limit).map { start in
+                Array(ids[start..<min(start + limit, ids.count)])
+            }
+            for (batch, stream) in self.cloudStreams where !batches.contains(batch) {
+                stream.stop()
+                self.cloudStreams.removeValue(forKey: batch)
+            }
+            for batch in batches where self.cloudStreams[batch] == nil {
+                let stream = RemoteMachineStream(machineIDs: batch) { [weak self] update, snapshot in
+                    self?.apply(update, snapshot: snapshot)
+                }
+                self.cloudStreams[batch] = stream
+                stream.start()
+            }
+        } else {
+            self.stopCloudStreams()
         }
         
-        for batch in batches where self.streams[batch] == nil {
-            let stream = RemoteMachineStream(machineIDs: batch) { [weak self] update, snapshot in
+        // 2. Direct Linux agent live SSE streams (only active while popup is open).
+        let desiredDirect = Set(self.currentDirectMachineIDs)
+        for (id, stream) in self.directStreams where !desiredDirect.contains(id) {
+            stream.stop()
+            self.directStreams.removeValue(forKey: id)
+        }
+        for id in self.currentDirectMachineIDs where self.directStreams[id] == nil {
+            guard let target = self.directTargetProvider?(id) else { continue }
+            let stream = RemoteMachineStream(
+                baseURL: target.baseURL,
+                auth: .bearer(target.token),
+                machineID: target.machineID
+            ) { [weak self] update, snapshot in
                 self?.apply(update, snapshot: snapshot)
             }
-            self.streams[batch] = stream
+            self.directStreams[id] = stream
             stream.start()
         }
     }
     
-    private func stopStreams() {
-        self.streams.values.forEach { $0.stop() }
-        self.streams.removeAll()
+    private func stopCloudStreams() {
+        self.cloudStreams.values.forEach { $0.stop() }
+        self.cloudStreams.removeAll()
+    }
+    
+    private func stopAllStreams() {
+        self.stopCloudStreams()
+        self.directStreams.values.forEach { $0.stop() }
+        self.directStreams.removeAll()
     }
     
     private func apply(_ update: RemoteMachineUpdate, snapshot: Bool) {
         let previous = snapshot ? nil : self.metrics[update.machineID]
         if let disks = update.modules?.disk, !disks.isEmpty, disks.keys != previous?.modules?.disk?.keys,
            let machine = self.snapshot?.machines.first(where: { $0.id == update.machineID }),
+           !machine.isDirect,
            disks.keys != machine.modules?.disk?.keys || machine.rootDiskID(in: update.modules) == nil {
             self.loadCallback?(true)
         }
@@ -198,12 +247,14 @@ internal class Popup: PopupWrapper {
             history.append(host.lastStatus?.lowercased() == "up")
         }
         guard self.contentLoaded else { return }
+        self.updatePromptVisibility()
         self.render(snapshot)
     }
     
     private func render(_ snapshot: RemoteSnapshot) {
         let enabledMachines = snapshot.machines.filter { $0.state }
         let enabledHosts = snapshot.hosts.filter { $0.state }
+        let singleMachine = enabledMachines.count == 1 && enabledHosts.isEmpty
         
         let groupById = Dictionary(snapshot.groups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let sortedMachines = enabledMachines.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
@@ -228,8 +279,6 @@ internal class Popup: PopupWrapper {
             }
         }
         
-        // Desired groups, in order: ungrouped first, then groups (in snapshot order).
-        // Each group holds its machines first, then its hosts.
         var groups: [(id: String, title: String?, machines: [RemoteMachine], hosts: [RemoteHost])] = []
         if !ungroupedMachines.isEmpty || !ungroupedHosts.isEmpty {
             groups.append((id: "", title: nil, machines: ungroupedMachines, hosts: ungroupedHosts))
@@ -243,23 +292,34 @@ internal class Popup: PopupWrapper {
         }
         
         let sectorIDs = Set(groups.map { $0.id })
-        
-        // 1. Remove groups that no longer exist
         self.groups.subviews.compactMap { $0 as? GroupView }.filter { !sectorIDs.contains($0.id) }.forEach { $0.removeFromSuperview() }
         
-        // 2. Add new / update existing
         groups.forEach { sector in
             if let view = self.groups.subviews.compactMap({ $0 as? GroupView }).first(where: { $0.id == sector.id }) {
-                view.update(title: sector.title, machines: sector.machines, hosts: sector.hosts, history: self.hostHistory, metrics: self.metrics)
+                view.update(
+                    title: sector.title,
+                    machines: sector.machines,
+                    hosts: sector.hosts,
+                    history: self.hostHistory,
+                    metrics: self.metrics,
+                    autoExpandSingle: singleMachine
+                )
             } else {
-                let view = GroupView(id: sector.id, title: sector.title)
+                let startExpanded = singleMachine || sector.id.hasPrefix(DirectNodesController.syntheticGroupPrefix)
+                let view = GroupView(id: sector.id, title: sector.title, initiallyExpanded: startExpanded)
                 view.sizeCallback = { [weak self] in self?.recalculateHeight() }
-                view.update(title: sector.title, machines: sector.machines, hosts: sector.hosts, history: self.hostHistory, metrics: self.metrics)
+                view.update(
+                    title: sector.title,
+                    machines: sector.machines,
+                    hosts: sector.hosts,
+                    history: self.hostHistory,
+                    metrics: self.metrics,
+                    autoExpandSingle: singleMachine
+                )
                 self.groups.addArrangedSubview(view)
             }
         }
         
-        // 3. Reorder to match `groups`
         groups.enumerated().forEach { (index, sector) in
             if let view = self.groups.arrangedSubviews.compactMap({ $0 as? GroupView }).first(where: { $0.id == sector.id }) {
                 self.groups.removeArrangedSubview(view)
@@ -267,7 +327,8 @@ internal class Popup: PopupWrapper {
             }
         }
         
-        self.currentMachineIDs = enabledMachines.map { $0.id }.sorted()
+        self.currentCloudMachineIDs = enabledMachines.filter { !$0.isDirect }.map { $0.id }.sorted()
+        self.currentDirectMachineIDs = enabledMachines.filter { $0.isDirect }.map { $0.id }.sorted()
         self.syncStreams()
         
         self.recalculateHeight()
@@ -282,22 +343,25 @@ private class GroupView: NSStackView {
     private var header: NSStackView?
     private let statusDot = DotView(color: .tertiaryLabelColor)
     private let chevron = NSImageView()
-    private var collapsed: Bool = true
+    private var collapsed: Bool
     
     private let body: NSStackView = {
         let v = NSStackView()
         v.orientation = .vertical
+        v.alignment = .width
         v.distribution = .fill
         v.spacing = 0
         v.translatesAutoresizingMaskIntoConstraints = false
         return v
     }()
     
-    public init(id: String, title: String?) {
+    public init(id: String, title: String?, initiallyExpanded: Bool = false) {
         self.id = id
+        self.collapsed = !initiallyExpanded
         super.init(frame: .zero)
         
         self.orientation = .vertical
+        self.alignment = .width
         self.distribution = .fill
         self.spacing = 0
         self.translatesAutoresizingMaskIntoConstraints = false
@@ -351,7 +415,11 @@ private class GroupView: NSStackView {
     }
     
     override func updateLayer() {
-        self.layer?.backgroundColor = (self.isDarkMode ? NSColor(red: 17/255, green: 17/255, blue: 17/255, alpha: 0.25) : NSColor(red: 245/255, green: 245/255, blue: 245/255, alpha: 1)).cgColor
+        self.layer?.backgroundColor = (
+            self.isDarkMode
+                ? NSColor(red: 17/255, green: 17/255, blue: 17/255, alpha: 0.25)
+                : NSColor(red: 245/255, green: 245/255, blue: 245/255, alpha: 1)
+        ).cgColor
     }
     
     @objc private func toggleCollapse() {
@@ -366,7 +434,14 @@ private class GroupView: NSStackView {
         self.chevron.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
     }
     
-    public func update(title: String?, machines: [RemoteMachine], hosts: [RemoteHost], history: [String: GridChartData], metrics: [String: RemoteMachineUpdate]) {
+    public func update(
+        title: String?,
+        machines: [RemoteMachine],
+        hosts: [RemoteHost],
+        history: [String: GridChartData],
+        metrics: [String: RemoteMachineUpdate],
+        autoExpandSingle: Bool
+    ) {
         if let titleLabel, let title { titleLabel.stringValue = title }
         self.statusDot.setColor(self.aggregateColor(machines: machines, hosts: hosts))
         
@@ -381,10 +456,11 @@ private class GroupView: NSStackView {
                 view = existing
             } else {
                 if case .host(let host) = item {
-                    view = RemoteItemView(item, history: history[host.id])
+                    view = RemoteItemView(item, history: history[host.id], autoExpand: false)
                 } else {
-                    view = RemoteItemView(item)
+                    view = RemoteItemView(item, autoExpand: autoExpandSingle)
                 }
+                view.sizeCallback = { [weak self] in self?.sizeCallback?() }
                 self.body.addArrangedSubview(view)
             }
             view.update(item, metrics: metrics)
@@ -418,68 +494,101 @@ private class GroupView: NSStackView {
 private class RemoteItemView: NSStackView {
     private var item: RemoteItem
     public var id: String { self.item.id }
+    public var sizeCallback: (() -> Void)?
     
     private let dot = DotView(color: .tertiaryLabelColor)
     private var labelField: LabelField = LabelField()
+    private let subtitleField: LabelField = LabelField("", size: 9)
+    private let chevron = NSImageView()
     
     private lazy var cpu = RemoteUsageView(symbol: "cpu", title: localizedString("CPU"))
     private lazy var ram = RemoteUsageView(symbol: "memorychip", title: localizedString("RAM"), zones: (0.8, 0.95))
     private lazy var gpu = RemoteUsageView(symbol: "tv", title: localizedString("GPU"))
     private lazy var disk = RemoteUsageView(symbol: "internaldrive", title: localizedString("Disk"))
+    private lazy var summaryStrip: LabelField = {
+        let field = LabelField("", size: 9)
+        field.textColor = .secondaryLabelColor
+        field.isHidden = true
+        return field
+    }()
+    private lazy var detailsView: RemoteMachineDetailsView = {
+        let view = RemoteMachineDetailsView()
+        view.isHidden = true
+        return view
+    }()
     
     private let grid: GridChartView
-    
     private let separator = RemoteSeparator()
-    private let rowHeight: CGFloat
-    private var heightConstraint: NSLayoutConstraint?
     
-    public init(_ item: RemoteItem, history: GridChartData? = nil) {
+    private var expanded: Bool = false
+    private var hasDetails: Bool = false
+    private var lastModules: RemoteModules?
+    
+    public init(_ item: RemoteItem, history: GridChartData? = nil, autoExpand: Bool = false) {
         self.grid = GridChartView(grid: (24, 1), history: history)
         self.item = item
-        switch item {
-        case .machine: self.rowHeight = 71
-        case .host:    self.rowHeight = 53
+        
+        if case .machine(let machine) = item {
+            let key = "Remote_machine_expanded_\(machine.id)"
+            self.expanded = Store.shared.bool(key: key, defaultValue: autoExpand && machine.isDirect)
         }
         
-        super.init(frame: NSRect(x: 0, y: 0, width: Constants.Popup.width, height: self.rowHeight))
-        let height = self.heightAnchor.constraint(equalToConstant: self.rowHeight)
-        height.priority = NSLayoutConstraint.Priority(999)
-        height.isActive = true
-        self.heightConstraint = height
+        super.init(frame: NSRect(x: 0, y: 0, width: Constants.Popup.width, height: 0))
+        self.translatesAutoresizingMaskIntoConstraints = false
         self.setContentHuggingPriority(.required, for: .vertical)
         
         self.orientation = .vertical
+        self.alignment = .width
         self.distribution = .fill
         self.spacing = 0
         self.edgeInsets = NSEdgeInsets(top: Constants.Popup.margins, left: Constants.Popup.margins, bottom: 0, right: Constants.Popup.margins)
         
         let header: NSStackView = {
-            let view: NSStackView = NSStackView()
+            let view = NSStackView()
             view.orientation = .horizontal
+            view.alignment = .centerY
             view.spacing = 4
             
             self.dot.setColor(item.status ? .systemGreen : .systemRed)
             self.labelField.stringValue = item.name
+            self.labelField.textColor = .labelColor
+            self.labelField.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+            self.subtitleField.textColor = .tertiaryLabelColor
+            
+            self.chevron.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+            self.chevron.contentTintColor = .secondaryLabelColor
+            self.chevron.isHidden = true
+            self.updateChevron()
             
             view.addArrangedSubview(self.dot)
             view.addArrangedSubview(self.labelField)
+            view.addArrangedSubview(self.subtitleField)
             view.addArrangedSubview(NSView())
+            view.addArrangedSubview(self.chevron)
             
             if let url = item.url {
                 view.addArrangedSubview(LinkButton(url, size: 10))
             }
             
+            let click = NSClickGestureRecognizer(target: self, action: #selector(self.toggleExpanded))
+            view.addGestureRecognizer(click)
+            
             return view
         }()
         
-        let stats: NSView
+        self.addArrangedSubview(header)
+        
         switch item {
-        case .machine: stats = self.machineStats()
-        case .host:    stats = self.hostStats()
+        case .machine:
+            let stats = self.machineStats()
+            self.addArrangedSubview(stats)
+            self.addArrangedSubview(self.summaryStrip)
+            self.addArrangedSubview(self.detailsView)
+        case .host:
+            let stats = self.hostStats()
+            self.addArrangedSubview(stats)
         }
         
-        self.addArrangedSubview(header)
-        self.addArrangedSubview(stats)
         self.addArrangedSubview(self.separator)
     }
     
@@ -492,7 +601,7 @@ private class RemoteItemView: NSStackView {
         view.columnSpacing = Constants.Popup.margins
         view.rowSpacing = 4
         view.row(at: 0).topPadding = Constants.Popup.margins
-        view.row(at: 1).bottomPadding = Constants.Popup.margins
+        view.row(at: 1).bottomPadding = 6
         view.xPlacement = .fill
         view.yPlacement = .center
         self.cpu.widthAnchor.constraint(equalTo: self.ram.widthAnchor).isActive = true
@@ -500,19 +609,42 @@ private class RemoteItemView: NSStackView {
     }
     
     private func hostStats() -> NSView {
-        let view: NSStackView = NSStackView()
+        let view = NSStackView()
         view.spacing = Constants.Popup.margins
         view.orientation = .horizontal
         view.alignment = .centerY
         view.distribution = .fillEqually
         view.translatesAutoresizingMaskIntoConstraints = false
-        view.edgeInsets = NSEdgeInsets(top: 2, left: 0, bottom: 2, right: 0)
+        view.edgeInsets = NSEdgeInsets(top: 6, left: 0, bottom: 8, right: 0)
         
         self.grid.heightAnchor.constraint(equalToConstant: 9).isActive = true
-        
         view.addArrangedSubview(self.grid)
-        
         return view
+    }
+    
+    @objc private func toggleExpanded() {
+        guard self.hasDetails, case .machine(let machine) = self.item else { return }
+        self.expanded.toggle()
+        Store.shared.set(key: "Remote_machine_expanded_\(machine.id)", value: self.expanded)
+        self.updateDetailsVisibility()
+        if self.expanded, let modules = self.lastModules {
+            self.detailsView.update(modules: modules)
+        }
+        self.sizeCallback?()
+    }
+    
+    private func updateChevron() {
+        let name = self.expanded ? "chevron.down" : "chevron.forward"
+        self.chevron.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+    }
+    
+    private func updateDetailsVisibility() {
+        self.chevron.isHidden = !self.hasDetails
+        self.updateChevron()
+        let shouldShow = self.hasDetails && self.expanded
+        if self.detailsView.isHidden == shouldShow {
+            self.detailsView.isHidden = !shouldShow
+        }
     }
     
     public func update(_ item: RemoteItem, metrics: [String: RemoteMachineUpdate]) {
@@ -523,26 +655,412 @@ private class RemoteItemView: NSStackView {
         switch item {
         case .machine(let machine):
             self.dot.setColor(machine.online ? .systemGreen : .systemRed)
+            self.subtitleField.stringValue = machine.subtitle
+            self.subtitleField.isHidden = machine.subtitle.isEmpty
             self.updateMetrics(metrics[machine.id])
         case .host(let host):
             self.dot.setColor(host.color)
+            self.subtitleField.stringValue = host.subtitle
+            self.subtitleField.isHidden = host.subtitle.isEmpty
         }
     }
     
     fileprivate func updateMetrics(_ update: RemoteMachineUpdate?) {
         guard case .machine(let machine) = self.item else { return }
         let modules = update?.modules ?? machine.modules
+        self.lastModules = modules
+        
         self.cpu.update(modules?.cpuUsage, preview: update?.preview?.cpu)
         self.ram.update(modules?.ramUsage, preview: update?.preview?.ram)
         let gpu = modules?.gpuUsage
         self.gpu.isHidden = gpu == nil
         self.gpu.update(gpu)
         self.disk.update(machine.diskUsage(in: modules))
+        
+        let previousHasDetails = self.hasDetails
+        self.hasDetails = modules?.hasRichDetails ?? false
+        self.updateSummaryStrip(modules)
+        self.updateDetailsVisibility()
+        
+        var heightChanged = previousHasDetails != self.hasDetails
+        if self.hasDetails && self.expanded, let modules {
+            if self.detailsView.update(modules: modules) {
+                heightChanged = true
+            }
+        }
+        if heightChanged {
+            self.sizeCallback?()
+        }
+    }
+    
+    private func updateSummaryStrip(_ modules: RemoteModules?) {
+        guard let modules, modules.hasRichDetails else {
+            if !self.summaryStrip.isHidden {
+                self.summaryStrip.isHidden = true
+            }
+            return
+        }
+        var parts: [String] = []
+        if let load1 = modules.primaryCPU?.load1 {
+            parts.append(String(format: "Load %.2f", load1))
+        }
+        if let temp = modules.primaryTemperature {
+            parts.append(temperature(temp))
+        }
+        if let net = modules.totalNetworkSpeed {
+            parts.append("↓\(RemoteFormat.speed(net.rx)) ↑\(RemoteFormat.speed(net.tx))")
+        }
+        self.summaryStrip.stringValue = parts.joined(separator: "  ·  ")
+        self.summaryStrip.isHidden = parts.isEmpty
     }
     
     public func setLast(_ isLast: Bool) {
         self.separator.isHidden = isLast
-        self.heightConstraint?.constant = self.rowHeight + (isLast ? 0 : 1)
+    }
+}
+
+// MARK: - Expandable Rich Linux / Remote Telemetry Drawer
+
+private class RemoteMachineDetailsView: NSStackView {
+    private let systemSection = DetailsSection(title: localizedString("System"))
+    private let cpuSection = DetailsSection(title: localizedString("CPU"))
+    private let memorySection = DetailsSection(title: localizedString("Memory"))
+    private let gpuSection = DetailsSection(title: localizedString("GPU"))
+    private let diskSection = DetailsSection(title: localizedString("Disk"))
+    private let networkSection = DetailsSection(title: localizedString("Network"))
+    private let sensorsSection = DetailsSection(title: localizedString("Sensors"))
+    private let processesSection = DetailsSection(title: localizedString("Top processes"))
+    
+    private var coreChart: ColumnChartView?
+    private var coreChartCount: Int = 0
+    private var lastStructureSignature: String = ""
+    
+    public init() {
+        super.init(frame: .zero)
+        
+        self.orientation = .vertical
+        self.distribution = .fill
+        self.spacing = 6
+        self.translatesAutoresizingMaskIntoConstraints = false
+        self.edgeInsets = NSEdgeInsets(top: 6, left: 0, bottom: 8, right: 0)
+        
+        for section in [
+            self.systemSection,
+            self.cpuSection,
+            self.memorySection,
+            self.gpuSection,
+            self.diskSection,
+            self.networkSection,
+            self.sensorsSection,
+            self.processesSection
+        ] {
+            section.isHidden = true
+            self.addArrangedSubview(section)
+            section.widthAnchor.constraint(equalTo: self.widthAnchor).isActive = true
+        }
+    }
+    
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+    
+    @discardableResult
+    public func update(modules: RemoteModules) -> Bool {
+        var signatureParts: [String] = []
+        
+        // 1. System
+        var sysRows: [(String, String)] = []
+        if let kernel = modules.system?.kernel, !kernel.isEmpty {
+            sysRows.append((localizedString("Kernel"), kernel))
+        }
+        if let uptime = modules.system?.uptimeSeconds {
+            sysRows.append((localizedString("Uptime"), RemoteFormat.uptime(uptime)))
+        }
+        if let load = modules.loadAverageText {
+            sysRows.append((localizedString("Load average"), load))
+        }
+        if let total = modules.system?.processesTotal {
+            let running = modules.system?.processesRunning ?? 0
+            sysRows.append((localizedString("Processes"), "\(running) / \(total)"))
+        }
+        self.systemSection.updateRows(sysRows)
+        signatureParts.append("sys:\(sysRows.count)")
+        
+        // 2. CPU
+        var cpuRows: [(String, String)] = []
+        if let cpu = modules.primaryCPU {
+            if let user = cpu.user, let sys = cpu.system {
+                var detail = "U \(RemoteFormat.percent(user)) · S \(RemoteFormat.percent(sys))"
+                if let io = cpu.iowait, io >= 0.005 {
+                    detail += " · IO \(RemoteFormat.percent(io))"
+                }
+                cpuRows.append((localizedString("Breakdown"), detail))
+            }
+            if let freq = cpu.frequencyMHz {
+                cpuRows.append((localizedString("Frequency"), RemoteFormat.frequency(freq)))
+            }
+            if let temp = cpu.temperature {
+                cpuRows.append((localizedString("Temperature"), temperature(temp, fractionDigits: 1)))
+            }
+            let perCore = cpu.perCore ?? []
+            if !perCore.isEmpty {
+                self.updateCoreChart(perCore)
+            } else {
+                self.cpuSection.setAccessory(nil)
+            }
+            signatureParts.append("cpu:\(cpuRows.count):\(!perCore.isEmpty ? 1 : 0)")
+        } else {
+            self.cpuSection.setAccessory(nil)
+            signatureParts.append("cpu:0:0")
+        }
+        self.cpuSection.updateRows(cpuRows)
+        
+        // 3. Memory
+        var memRows: [(String, String)] = []
+        if let ram = modules.ram, ram.total > 0 {
+            memRows.append((localizedString("Used"), "\(RemoteFormat.memory(ram.used)) / \(RemoteFormat.memory(ram.total))"))
+            if let avail = ram.available {
+                memRows.append((localizedString("Available"), RemoteFormat.memory(avail)))
+            }
+            if let cached = ram.cached, cached > 0 {
+                memRows.append((localizedString("Cached"), RemoteFormat.memory(cached)))
+            }
+            if let swapTotal = ram.swapTotal, swapTotal > 0 {
+                let swapUsed = ram.swapUsed ?? 0
+                memRows.append((localizedString("Swap"), "\(RemoteFormat.memory(swapUsed)) / \(RemoteFormat.memory(swapTotal))"))
+            }
+            if let pressure = ram.pressure, pressure > 0 {
+                memRows.append((localizedString("Pressure"), RemoteFormat.percent(pressure)))
+            }
+        }
+        self.memorySection.updateRows(memRows)
+        signatureParts.append("mem:\(memRows.count)")
+        
+        // 4. GPU(s)
+        var gpuRows: [(String, String)] = []
+        if let gpus = modules.gpu, !gpus.isEmpty {
+            for key in gpus.keys.sorted() {
+                guard let gpu = gpus[key] else { continue }
+                let label = gpu.name ?? key
+                var parts: [String] = []
+                if let u = gpu.utilization { parts.append(RemoteFormat.percent(u)) }
+                if let used = gpu.memoryUsed, let total = gpu.memoryTotal, total > 0 {
+                    parts.append("\(RemoteFormat.memory(used))/\(RemoteFormat.memory(total))")
+                }
+                if let temp = gpu.temperature { parts.append(temperature(temp)) }
+                if let power = gpu.powerWatts, power > 0 {
+                    parts.append(String(format: "%.0fW", power))
+                }
+                gpuRows.append((label, parts.isEmpty ? "—" : parts.joined(separator: " · ")))
+            }
+        }
+        self.gpuSection.updateRows(gpuRows)
+        signatureParts.append("gpu:\(gpuRows.count)")
+        
+        // 5. Disks
+        var diskRows: [(String, String)] = []
+        if let disks = modules.disk, !disks.isEmpty {
+            let sorted = disks.keys.sorted { lhs, rhs in
+                if lhs == "/" { return true }
+                if rhs == "/" { return false }
+                return lhs < rhs
+            }
+            for key in sorted.prefix(6) {
+                guard let d = disks[key] else { continue }
+                var val = RemoteFormat.percent(d.usage)
+                if let used = d.used, let total = d.total, total > 0 {
+                    val = "\(RemoteFormat.disk(used)) / \(RemoteFormat.disk(total))"
+                }
+                diskRows.append((d.displayMount, val))
+            }
+            if let io = modules.totalDiskIO {
+                diskRows.append((localizedString("I/O"), "R \(RemoteFormat.speed(io.read)) · W \(RemoteFormat.speed(io.write))"))
+            }
+        }
+        self.diskSection.updateRows(diskRows)
+        signatureParts.append("disk:\(diskRows.count)")
+        
+        // 6. Network
+        var netRows: [(String, String)] = []
+        if let nets = modules.network, !nets.isEmpty {
+            for key in nets.keys.sorted().prefix(4) {
+                guard let n = nets[key] else { continue }
+                let ifaceName = n.interface ?? key
+                let title = n.ipv4.map { "\(ifaceName) (\($0))" } ?? ifaceName
+                let rx = RemoteFormat.speed(n.rxBytesPerSec ?? 0)
+                let tx = RemoteFormat.speed(n.txBytesPerSec ?? 0)
+                netRows.append((title, "↓\(rx) ↑\(tx)"))
+            }
+        }
+        self.networkSection.updateRows(netRows)
+        signatureParts.append("net:\(netRows.count)")
+        
+        // 7. Sensors
+        var sensorRows: [(String, String)] = []
+        if let sensors = modules.sensors, !sensors.isEmpty {
+            for s in sensors.prefix(8) {
+                let formatted: String
+                switch s.category {
+                case "temperature":
+                    formatted = temperature(s.value, fractionDigits: 1)
+                case "fan":
+                    formatted = "\(Int(s.value.rounded())) RPM"
+                case "power":
+                    formatted = String(format: "%.1f W", s.value)
+                default:
+                    formatted = String(format: "%.1f %@", s.value, s.unit)
+                }
+                sensorRows.append((s.name, formatted))
+            }
+        }
+        self.sensorsSection.updateRows(sensorRows)
+        signatureParts.append("sen:\(sensorRows.count)")
+        
+        // 8. Top Processes
+        var procRows: [(String, String)] = []
+        if let procs = modules.processes, !procs.isEmpty {
+            for proc in procs.prefix(5) {
+                let cpuStr = String(format: "%.1f%%", proc.cpu)
+                let memStr = RemoteFormat.memory(proc.memoryBytes)
+                procRows.append((proc.name, "\(cpuStr) · \(memStr)"))
+            }
+        }
+        self.processesSection.updateRows(procRows)
+        signatureParts.append("proc:\(procRows.count)")
+        
+        let signature = signatureParts.joined(separator: "|")
+        let changed = signature != self.lastStructureSignature
+        self.lastStructureSignature = signature
+        return changed
+    }
+    
+    private func updateCoreChart(_ perCore: [Double]) {
+        let count = min(perCore.count, 64)
+        guard count > 0 else { return }
+        if self.coreChart == nil || self.coreChartCount != count {
+            let chart = ColumnChartView(frame: NSRect(x: 0, y: 0, width: Constants.Popup.width - 20, height: 22), num: count, animation: false)
+            chart.translatesAutoresizingMaskIntoConstraints = false
+            chart.heightAnchor.constraint(equalToConstant: 22).isActive = true
+            self.coreChart = chart
+            self.coreChartCount = count
+            self.cpuSection.setAccessory(chart)
+        }
+        let values = perCore.prefix(count).map { ratio in
+            let clamped = min(1.0, max(0.0, ratio))
+            return ColorValue(clamped, color: clamped.usageColor(zones: (0.6, 0.8)))
+        }
+        self.coreChart?.setValues(values)
+    }
+}
+
+private class DetailsSection: NSStackView {
+    private let headerLabel: LabelField
+    private let rowsStack: NSStackView = {
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.distribution = .fill
+        stack.spacing = 2
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        return stack
+    }()
+    private var accessory: NSView?
+    private var rowViews: [DetailsKeyValueRow] = []
+    
+    public init(title: String) {
+        self.headerLabel = LabelField(title, size: 9.5)
+        super.init(frame: .zero)
+        
+        self.orientation = .vertical
+        self.distribution = .fill
+        self.alignment = .leading
+        self.spacing = 3
+        self.translatesAutoresizingMaskIntoConstraints = false
+        
+        self.headerLabel.font = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
+        self.headerLabel.textColor = .tertiaryLabelColor
+        
+        self.addArrangedSubview(self.headerLabel)
+        self.addArrangedSubview(self.rowsStack)
+        self.rowsStack.widthAnchor.constraint(equalTo: self.widthAnchor).isActive = true
+    }
+    
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+    
+    public func setAccessory(_ view: NSView?) {
+        if self.accessory === view { return }
+        if let existing = self.accessory {
+            self.removeArrangedSubview(existing)
+            existing.removeFromSuperview()
+        }
+        self.accessory = view
+        if let view {
+            self.addArrangedSubview(view)
+            view.widthAnchor.constraint(equalTo: self.widthAnchor).isActive = true
+        }
+        self.isHidden = self.rowViews.isEmpty && self.accessory == nil
+    }
+    
+    public func updateRows(_ rows: [(String, String)]) {
+        if rows.count != self.rowViews.count {
+            for view in self.rowViews {
+                self.rowsStack.removeArrangedSubview(view)
+                view.removeFromSuperview()
+            }
+            self.rowViews = rows.map { pair in
+                let row = DetailsKeyValueRow(key: pair.0, value: pair.1)
+                self.rowsStack.addArrangedSubview(row)
+                row.widthAnchor.constraint(equalTo: self.rowsStack.widthAnchor).isActive = true
+                return row
+            }
+        } else {
+            for (idx, pair) in rows.enumerated() {
+                self.rowViews[idx].update(key: pair.0, value: pair.1)
+            }
+        }
+        self.isHidden = self.rowViews.isEmpty && self.accessory == nil
+    }
+}
+
+private class DetailsKeyValueRow: NSStackView {
+    private let keyField: LabelField
+    private let valueField: ValueField
+    
+    public init(key: String, value: String) {
+        self.keyField = LabelField(key, size: 10)
+        self.valueField = ValueField(value, size: 10)
+        super.init(frame: .zero)
+        
+        self.orientation = .horizontal
+        self.alignment = .centerY
+        self.distribution = .fill
+        self.spacing = 4
+        self.translatesAutoresizingMaskIntoConstraints = false
+        
+        self.keyField.textColor = .secondaryLabelColor
+        self.keyField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        self.valueField.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+        self.valueField.textColor = .labelColor
+        self.valueField.setContentHuggingPriority(.required, for: .horizontal)
+        self.valueField.setContentCompressionResistancePriority(.required, for: .horizontal)
+        
+        self.addArrangedSubview(self.keyField)
+        self.addArrangedSubview(NSView())
+        self.addArrangedSubview(self.valueField)
+    }
+    
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+    
+    public func update(key: String, value: String) {
+        if self.keyField.stringValue != key {
+            self.keyField.stringValue = key
+        }
+        if self.valueField.stringValue != value {
+            self.valueField.stringValue = value
+        }
     }
 }
 

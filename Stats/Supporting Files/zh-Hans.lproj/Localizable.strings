@@ -587,3 +587,34 @@
 "Login to System Stats to see your devices" = "登录 System Stats 以查看您的设备"; // qwen3.8:27b
 "Monitor HTTP, ICMP and custom endpoints" = "监控 HTTP、ICMP 和自定义端点"; // qwen3.8:27b
 "Monitor and control your Macs from anywhere. Sign in to your System Stats account to see all your devices and hosts in one place." = "随时随地监控和控制你的 Mac。登录你的 System Stats 账户，即可在一个地方查看所有设备和主机。"; // qwen3.8:27b
+
+// Direct Linux / Remote nodes
+"Direct" = "直连节点";
+"Direct nodes" = "直连节点";
+"No direct nodes configured" = "尚未配置直连节点";
+"Add Linux / Direct node" = "添加 Linux / 直连节点";
+"Add node" = "添加节点";
+"Endpoint URL" = "端点地址";
+"Bearer token" = "Bearer 令牌";
+"Optional Bearer token" = "可选 Bearer 令牌";
+"Group" = "分组";
+"Test" = "测试连接";
+"Testing..." = "正在测试...";
+"Connected" = "已连接";
+"Saved" = "已保存";
+"Edit" = "编辑";
+"Delete" = "删除";
+"Invalid endpoint URL" = "端点地址无效";
+"Authentication failed (check Bearer token)" = "鉴权失败（请检查 Bearer 令牌）";
+"Server returned HTTP" = "服务器返回 HTTP";
+"Unexpected response from agent" = "Agent 返回格式异常";
+"Linux Agent" = "Linux 监控 Agent";
+"Run LinuxAgent/install.sh on your Linux machine, or forward port 9108 over SSH (-L 9108:127.0.0.1:9108)." = "在 Linux 开发机上运行 LinuxAgent/install.sh，或通过 SSH 转发端口 9108（-L 9108:127.0.0.1:9108）。";
+"Sign in to System Stats or add a Direct Linux node in Settings" = "登录 System Stats 或在设置中添加直连 Linux 节点";
+"Kernel" = "内核";
+"Load average" = "平均负载";
+"Processes" = "进程数";
+"Breakdown" = "占比分布";
+"Available" = "可用";
+"Cached" = "缓存";
+"I/O" = "读写速率";

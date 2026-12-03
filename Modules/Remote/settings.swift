@@ -18,13 +18,14 @@ internal class Settings: NSStackView, Settings_v {
     public var toggleCallback: (() -> Void) = {}
     public var loadCallback: (() -> Void)?
     
-    private let heroView: HeroView = HeroView()
-    private var settingsView: NSStackView? = nil
     private var tabView: NSTabView?
     private var segmentedControl: NSSegmentedControl?
     
     private let machinesList: RemoteList = RemoteList()
+    private let directNodesView: DirectNodesSettingsView = DirectNodesSettingsView()
+    private let hostsContainer: NSStackView = NSStackView()
     private let hostsList: RemoteList = RemoteList()
+    private let heroView: HeroView = HeroView()
     
     private var snapshot: RemoteSnapshot?
     
@@ -39,20 +40,27 @@ internal class Settings: NSStackView, Settings_v {
         self.machinesList.toggleCallback = { [weak self] in self?.toggleCallback() }
         self.hostsList.toggleCallback = { [weak self] in self?.toggleCallback() }
         
+        self.hostsContainer.orientation = .vertical
+        self.hostsContainer.spacing = Constants.Settings.margin
+        self.hostsContainer.addArrangedSubview(self.heroView)
+        self.hostsContainer.addArrangedSubview(self.hostsList)
+        self.heroView.widthAnchor.constraint(equalTo: self.hostsContainer.widthAnchor).isActive = true
+        self.hostsList.widthAnchor.constraint(equalTo: self.hostsContainer.widthAnchor).isActive = true
+        
         let settingsView = self.settings()
-        self.settingsView = settingsView
-        
-        self.addArrangedSubview(self.heroView)
         self.addArrangedSubview(settingsView)
-        
-        self.heroView.widthAnchor.constraint(equalTo: self.widthAnchor).isActive = true
+        settingsView.widthAnchor.constraint(equalTo: self.widthAnchor).isActive = true
         self.segmentedControl?.widthAnchor.constraint(equalTo: self.widthAnchor).isActive = true
         self.tabView?.widthAnchor.constraint(equalTo: self.widthAnchor).isActive = true
         
-        self.render(authorized: SystemStats.shared.isAuthorized)
+        self.renderAuthState(SystemStats.shared.isAuthorized)
+        if !SystemStats.shared.isAuthorized && RemoteNodeStore.shared.nodes().isEmpty {
+            self.selectTab(index: 1)
+        }
         
         NotificationCenter.default.addObserver(self, selector: #selector(self.windowVisibilityChanged), name: .openWindow, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(self.handleRemoteState), name: .remoteState, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.handleDirectNodesChanged), name: .remoteDirectNodesChanged, object: nil)
     }
     
     required init?(coder: NSCoder) {
@@ -66,23 +74,37 @@ internal class Settings: NSStackView, Settings_v {
     @objc private func windowVisibilityChanged(_ notification: Notification) {
         guard notification.userInfo?["state"] as? Bool == true, notification.userInfo?["module"] as? String == self.title else { return }
         self.loadCallback?()
+        self.directNodesView.reload(snapshot: self.snapshot)
     }
     
     @objc private func handleRemoteState(_ notification: Notification) {
         guard let auth = notification.userInfo?["auth"] as? Bool else { return }
         DispatchQueue.main.async { [weak self] in
-            self?.render(authorized: auth)
+            self?.renderAuthState(auth)
             if auth, self?.window?.isVisible == true { self?.loadCallback?() }
         }
     }
     
-    private func render(authorized: Bool) {
+    @objc private func handleDirectNodesChanged() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.directNodesView.reload(snapshot: self.snapshot)
+        }
+    }
+    
+    private func renderAuthState(_ authorized: Bool) {
         self.heroView.isHidden = authorized
-        self.settingsView?.isHidden = !authorized
+        self.hostsList.isHidden = !authorized
+    }
+    
+    private func selectTab(index: Int) {
+        self.segmentedControl?.selectedSegment = index
+        self.tabView?.selectTabViewItem(at: index)
     }
     
     public func load(widgets: [widget_t]) {
         if let snapshot = self.snapshot { self.render(snapshot) }
+        self.directNodesView.reload(snapshot: self.snapshot)
     }
     
     public override func viewDidMoveToWindow() {
@@ -92,7 +114,10 @@ internal class Settings: NSStackView, Settings_v {
     
     internal func update(_ snapshot: RemoteSnapshot) {
         self.snapshot = snapshot
-        if self.window != nil { self.render(snapshot) }
+        if self.window != nil {
+            self.render(snapshot)
+            self.directNodesView.reload(snapshot: snapshot)
+        }
     }
     
     private func render(_ snapshot: RemoteSnapshot) {
@@ -141,7 +166,7 @@ internal class Settings: NSStackView, Settings_v {
         view.translatesAutoresizingMaskIntoConstraints = false
         
         let segmentedControl = NSSegmentedControl(
-            labels: [localizedString("Machines"), localizedString("Hosts")],
+            labels: [localizedString("Machines"), localizedString("Direct"), localizedString("Hosts")],
             trackingMode: .selectOne,
             target: self,
             action: #selector(self.switchTabs)
@@ -157,14 +182,19 @@ internal class Settings: NSStackView, Settings_v {
         tabView.drawsBackground = false
         self.tabView = tabView
         
-        let machinesTab: NSTabViewItem = NSTabViewItem()
+        let machinesTab = NSTabViewItem()
         machinesTab.label = localizedString("Machines")
         machinesTab.view = self.machinesList
         tabView.addTabViewItem(machinesTab)
         
-        let hostsTab: NSTabViewItem = NSTabViewItem()
+        let directTab = NSTabViewItem()
+        directTab.label = localizedString("Direct")
+        directTab.view = self.directNodesView
+        tabView.addTabViewItem(directTab)
+        
+        let hostsTab = NSTabViewItem()
         hostsTab.label = localizedString("Hosts")
-        hostsTab.view = self.hostsList
+        hostsTab.view = self.hostsContainer
         tabView.addTabViewItem(hostsTab)
         
         view.addArrangedSubview(segmentedControl)
@@ -175,6 +205,289 @@ internal class Settings: NSStackView, Settings_v {
     
     @objc func switchTabs(sender: NSSegmentedControl) {
         self.tabView?.selectTabViewItem(at: sender.selectedSegment)
+    }
+}
+
+// MARK: - Direct Linux Nodes Management
+
+private class DirectNodesSettingsView: ScrollableStackView {
+    private let listContainer: NSStackView = {
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .width
+        stack.spacing = Constants.Settings.margin
+        return stack
+    }()
+    
+    private let nameField = NSTextField()
+    private let urlField = NSTextField()
+    private let tokenField = NSSecureTextField()
+    private let groupField = NSTextField()
+    private let statusLabel = LabelField("", size: 11)
+    private let saveButton = NSButton()
+    private let cancelButton = NSButton()
+    private let testButton = NSButton()
+    
+    private var editingNodeID: String?
+    private var probeTask: Task<Void, Never>?
+    
+    public init() {
+        super.init(frame: .zero)
+        
+        self.autoresizingMask = [.width, .height]
+        self.stackView.orientation = .vertical
+        self.stackView.alignment = .width
+        self.stackView.spacing = Constants.Settings.margin
+        
+        self.stackView.addArrangedSubview(self.listContainer)
+        self.stackView.addArrangedSubview(self.buildFormSection())
+        self.stackView.addArrangedSubview(self.buildHintSection())
+        
+        self.reload(snapshot: nil)
+    }
+    
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+    
+    deinit {
+        self.probeTask?.cancel()
+    }
+    
+    private func buildFormSection() -> PreferencesSection {
+        self.configureField(self.nameField, placeholder: "Linux Dev Box")
+        self.configureField(self.urlField, placeholder: "http://192.168.1.50:9108")
+        self.configureField(self.tokenField, placeholder: localizedString("Optional Bearer token"))
+        self.configureField(self.groupField, placeholder: "Linux")
+        
+        self.testButton.title = localizedString("Test")
+        self.testButton.bezelStyle = .rounded
+        self.testButton.target = self
+        self.testButton.action = #selector(self.testConnection)
+        
+        self.cancelButton.title = localizedString("Cancel")
+        self.cancelButton.bezelStyle = .rounded
+        self.cancelButton.target = self
+        self.cancelButton.action = #selector(self.cancelEdit)
+        self.cancelButton.isHidden = true
+        
+        self.saveButton.title = localizedString("Add node")
+        self.saveButton.bezelStyle = .rounded
+        self.saveButton.target = self
+        self.saveButton.action = #selector(self.saveNode)
+        
+        self.statusLabel.textColor = .secondaryLabelColor
+        self.statusLabel.lineBreakMode = .byTruncatingTail
+        
+        let actionRow = NSStackView(views: [self.statusLabel, NSView(), self.testButton, self.cancelButton, self.saveButton])
+        actionRow.orientation = .horizontal
+        actionRow.alignment = .centerY
+        actionRow.spacing = 6
+        
+        return PreferencesSection(title: localizedString("Add Linux / Direct node"), [
+            PreferencesRow(localizedString("Name"), component: self.nameField),
+            PreferencesRow(localizedString("Endpoint URL"), component: self.urlField),
+            PreferencesRow(localizedString("Bearer token"), component: self.tokenField),
+            PreferencesRow(localizedString("Group"), component: self.groupField),
+            actionRow
+        ])
+    }
+    
+    private func buildHintSection() -> PreferencesSection {
+        let hint = LabelField(
+            localizedString("Run LinuxAgent/install.sh on your Linux machine, or forward port 9108 over SSH (-L 9108:127.0.0.1:9108)."),
+            size: 11
+        )
+        hint.textColor = .secondaryLabelColor
+        hint.maximumNumberOfLines = 0
+        hint.cell?.usesSingleLineMode = false
+        return PreferencesSection(title: localizedString("Linux Agent"), [hint])
+    }
+    
+    private func configureField(_ field: NSTextField, placeholder: String) {
+        field.placeholderString = placeholder
+        field.font = NSFont.systemFont(ofSize: 12)
+        field.usesSingleLineMode = true
+        field.widthAnchor.constraint(equalToConstant: 240).isActive = true
+    }
+    
+    public func reload(snapshot: RemoteSnapshot?) {
+        for subview in self.listContainer.arrangedSubviews {
+            self.listContainer.removeArrangedSubview(subview)
+            subview.removeFromSuperview()
+        }
+        
+        let nodes = RemoteNodeStore.shared.nodes()
+        guard !nodes.isEmpty else {
+            self.listContainer.addArrangedSubview(
+                PreferencesSection(title: localizedString("Direct nodes"), subtitle: localizedString("No direct nodes configured"))
+            )
+            return
+        }
+        
+        let onlineByNodeID: [String: Bool] = Dictionary(
+            (snapshot?.machines ?? []).compactMap { machine -> (String, Bool)? in
+                guard let nodeID = machine.directNodeID else { return nil }
+                return (nodeID, machine.online)
+            },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        
+        let section = PreferencesSection(title: localizedString("Direct nodes"))
+        for node in nodes {
+            section.add(self.nodeRow(node, online: onlineByNodeID[node.id]))
+        }
+        self.listContainer.addArrangedSubview(section)
+    }
+    
+    private func nodeRow(_ node: RemoteNodeConfig, online: Bool?) -> NSView {
+        let dotColor: NSColor
+        if !node.enabled {
+            dotColor = .tertiaryLabelColor
+        } else if online == true {
+            dotColor = .systemGreen
+        } else {
+            dotColor = .systemRed
+        }
+        let dot = DotView(color: dotColor)
+        
+        let titleField = TextView()
+        titleField.stringValue = node.displayName
+        titleField.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+        
+        var subtitleParts = [node.url]
+        if let group = node.normalizedGroup {
+            subtitleParts.append(group)
+        }
+        let subtitleField = TextView()
+        subtitleField.stringValue = subtitleParts.joined(separator: " · ")
+        subtitleField.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        subtitleField.textColor = .secondaryLabelColor
+        
+        let textStack = NSStackView(views: [titleField, subtitleField])
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 1
+        
+        let editBtn = NSButton()
+        editBtn.bezelStyle = .inline
+        editBtn.isBordered = false
+        editBtn.image = NSImage(systemSymbolName: "pencil", accessibilityDescription: localizedString("Edit"))
+        editBtn.contentTintColor = .secondaryLabelColor
+        editBtn.identifier = NSUserInterfaceItemIdentifier(node.id)
+        editBtn.target = self
+        editBtn.action = #selector(self.editNode(_:))
+        
+        let deleteBtn = NSButton()
+        deleteBtn.bezelStyle = .inline
+        deleteBtn.isBordered = false
+        deleteBtn.image = NSImage(systemSymbolName: "trash", accessibilityDescription: localizedString("Delete"))
+        deleteBtn.contentTintColor = .systemRed
+        deleteBtn.identifier = NSUserInterfaceItemIdentifier(node.id)
+        deleteBtn.target = self
+        deleteBtn.action = #selector(self.deleteNode(_:))
+        
+        let toggle = self.switchView(action: #selector(self.toggleNode(_:)), state: node.enabled)
+        toggle.identifier = NSUserInterfaceItemIdentifier(node.id)
+        
+        let row = NSStackView(views: [dot, textStack, NSView(), editBtn, deleteBtn, toggle])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.distribution = .fill
+        row.spacing = 8
+        row.edgeInsets = NSEdgeInsets(top: Constants.Settings.margin / 2, left: 0, bottom: (Constants.Settings.margin / 2) - 1, right: 0)
+        return row
+    }
+    
+    @objc private func toggleNode(_ sender: NSControl) {
+        guard let nodeID = sender.identifier?.rawValue else { return }
+        RemoteNodeStore.shared.setEnabled(controlState(sender), for: nodeID)
+    }
+    
+    @objc private func editNode(_ sender: NSButton) {
+        guard let nodeID = sender.identifier?.rawValue,
+              let node = RemoteNodeStore.shared.node(id: nodeID) else { return }
+        self.editingNodeID = nodeID
+        self.nameField.stringValue = node.name
+        self.urlField.stringValue = node.url
+        self.tokenField.stringValue = RemoteNodeStore.shared.token(for: nodeID) ?? ""
+        self.groupField.stringValue = node.group
+        self.saveButton.title = localizedString("Save")
+        self.cancelButton.isHidden = false
+        self.setStatus("", color: .secondaryLabelColor)
+    }
+    
+    @objc private func cancelEdit() {
+        self.resetForm()
+    }
+    
+    @objc private func deleteNode(_ sender: NSButton) {
+        guard let nodeID = sender.identifier?.rawValue else { return }
+        if self.editingNodeID == nodeID {
+            self.resetForm()
+        }
+        RemoteNodeStore.shared.remove(id: nodeID)
+    }
+    
+    @objc private func testConnection() {
+        let rawURL = self.urlField.stringValue
+        let token = self.tokenField.stringValue
+        self.probeTask?.cancel()
+        self.testButton.isEnabled = false
+        self.setStatus(localizedString("Testing..."), color: .secondaryLabelColor)
+        
+        self.probeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.testButton.isEnabled = true }
+            do {
+                let result = try await RemoteNodeStore.shared.probe(rawURL: rawURL, token: token)
+                guard !Task.isCancelled else { return }
+                if self.nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   let detectedName = result.name, !detectedName.isEmpty {
+                    self.nameField.stringValue = detectedName
+                }
+                let osDesc = [result.os, result.kernel].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                self.setStatus(osDesc.isEmpty ? localizedString("Connected") : "\(localizedString("Connected")): \(osDesc)", color: .systemGreen)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.setStatus(error.localizedDescription, color: .systemRed)
+            }
+        }
+    }
+    
+    @objc private func saveNode() {
+        let rawURL = self.urlField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let normalized = RemoteNodeEndpoint.normalizeURL(rawURL) else {
+            self.setStatus(localizedString("Invalid endpoint URL"), color: .systemRed)
+            return
+        }
+        let existing = self.editingNodeID.flatMap { RemoteNodeStore.shared.node(id: $0) }
+        let config = RemoteNodeConfig(
+            id: existing?.id ?? UUID().uuidString,
+            name: self.nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            url: normalized.absoluteString,
+            group: self.groupField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            enabled: existing?.enabled ?? true
+        )
+        let token = self.tokenField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        RemoteNodeStore.shared.upsert(config, token: token.isEmpty ? nil : token)
+        self.resetForm()
+        self.setStatus(localizedString("Saved"), color: .systemGreen)
+    }
+    
+    private func resetForm() {
+        self.editingNodeID = nil
+        self.nameField.stringValue = ""
+        self.urlField.stringValue = ""
+        self.tokenField.stringValue = ""
+        self.groupField.stringValue = ""
+        self.saveButton.title = localizedString("Add node")
+        self.cancelButton.isHidden = true
+    }
+    
+    private func setStatus(_ text: String, color: NSColor) {
+        self.statusLabel.stringValue = text
+        self.statusLabel.textColor = color
     }
 }
 
