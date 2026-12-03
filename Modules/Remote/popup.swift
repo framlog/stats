@@ -58,7 +58,8 @@ internal class Popup: PopupWrapper {
         let view = NSStackView()
         view.spacing = Constants.Popup.spacing * 2
         view.orientation = .vertical
-        view.alignment = .width
+        view.alignment = .leading
+        view.translatesAutoresizingMaskIntoConstraints = false
         return view
     }()
     
@@ -82,7 +83,7 @@ internal class Popup: PopupWrapper {
         super.init(module, frame: NSRect(x: 0, y: 0, width: Constants.Popup.width, height: 0))
         
         self.orientation = .vertical
-        self.alignment = .width
+        self.alignment = .leading
         self.distribution = .fill
         self.spacing = 0
         self.setClippingResistancePriority(.defaultLow, for: .vertical)
@@ -95,8 +96,8 @@ internal class Popup: PopupWrapper {
     private func recalculateHeight() {
         self.layoutSubtreeIfNeeded()
         let h = self.fittingSize.height
-        if h > 0 && self.frame.size.height != h {
-            self.setFrameSize(NSSize(width: self.frame.width, height: h))
+        if h > 0 && (self.frame.size.height != h || self.frame.size.width != Constants.Popup.width) {
+            self.setFrameSize(NSSize(width: Constants.Popup.width, height: h))
             self.sizeCallback?(self.frame.size)
         }
     }
@@ -132,13 +133,13 @@ internal class Popup: PopupWrapper {
         guard self.contentLoaded else { return }
         if !self.hasVisibleContent {
             if let loginPrompt = self.loginPrompt, loginPrompt.superview == nil {
-                self.addArrangedSubview(loginPrompt)
+                self.addSection(loginPrompt)
             }
             self.groups.removeFromSuperview()
         } else {
             self.loginPrompt?.removeFromSuperview()
             if self.groups.superview == nil {
-                self.addArrangedSubview(self.groups)
+                self.addSection(self.groups)
             }
         }
     }
@@ -317,11 +318,15 @@ internal class Popup: PopupWrapper {
                     autoExpandSingle: singleMachine
                 )
                 self.groups.addArrangedSubview(view)
+                view.widthAnchor.constraint(equalTo: self.groups.widthAnchor).isActive = true
             }
         }
         
         groups.enumerated().forEach { (index, sector) in
             if let view = self.groups.arrangedSubviews.compactMap({ $0 as? GroupView }).first(where: { $0.id == sector.id }) {
+                if self.groups.arrangedSubviews.indices.contains(index), self.groups.arrangedSubviews[index] === view {
+                    return
+                }
                 self.groups.removeArrangedSubview(view)
                 self.groups.insertArrangedSubview(view, at: index)
             }
@@ -348,7 +353,7 @@ private class GroupView: NSStackView {
     private let body: NSStackView = {
         let v = NSStackView()
         v.orientation = .vertical
-        v.alignment = .width
+        v.alignment = .leading
         v.distribution = .fill
         v.spacing = 0
         v.translatesAutoresizingMaskIntoConstraints = false
@@ -361,7 +366,7 @@ private class GroupView: NSStackView {
         super.init(frame: .zero)
         
         self.orientation = .vertical
-        self.alignment = .width
+        self.alignment = .leading
         self.distribution = .fill
         self.spacing = 0
         self.translatesAutoresizingMaskIntoConstraints = false
@@ -408,6 +413,7 @@ private class GroupView: NSStackView {
         }
         
         self.addArrangedSubview(self.body)
+        self.body.widthAnchor.constraint(equalTo: self.widthAnchor).isActive = true
     }
     
     required init?(coder: NSCoder) {
@@ -462,10 +468,14 @@ private class GroupView: NSStackView {
                 }
                 view.sizeCallback = { [weak self] in self?.sizeCallback?() }
                 self.body.addArrangedSubview(view)
+                let horizontalInset = self.body.edgeInsets.left + self.body.edgeInsets.right
+                view.widthAnchor.constraint(equalTo: self.body.widthAnchor, constant: -horizontalInset).isActive = true
             }
             view.update(item, metrics: metrics)
-            self.body.removeArrangedSubview(view)
-            self.body.insertArrangedSubview(view, at: index)
+            if !(self.body.arrangedSubviews.indices.contains(index) && self.body.arrangedSubviews[index] === view) {
+                self.body.removeArrangedSubview(view)
+                self.body.insertArrangedSubview(view, at: index)
+            }
             view.setLast(index == items.count - 1)
         }
     }
@@ -538,10 +548,15 @@ private class RemoteItemView: NSStackView {
         self.setContentHuggingPriority(.required, for: .vertical)
         
         self.orientation = .vertical
-        self.alignment = .width
+        self.alignment = .leading
         self.distribution = .fill
         self.spacing = 0
-        self.edgeInsets = NSEdgeInsets(top: Constants.Popup.margins, left: Constants.Popup.margins, bottom: 0, right: Constants.Popup.margins)
+        self.edgeInsets = NSEdgeInsets(
+            top: Constants.Popup.margins,
+            left: Constants.Popup.margins,
+            bottom: Constants.Popup.margins,
+            right: Constants.Popup.margins
+        )
         
         let header: NSStackView = {
             let view = NSStackView()
@@ -576,7 +591,9 @@ private class RemoteItemView: NSStackView {
             return view
         }()
         
+        let horizontalInset = Constants.Popup.margins * 2
         self.addArrangedSubview(header)
+        header.widthAnchor.constraint(equalTo: self.widthAnchor, constant: -horizontalInset).isActive = true
         
         switch item {
         case .machine:
@@ -584,12 +601,17 @@ private class RemoteItemView: NSStackView {
             self.addArrangedSubview(stats)
             self.addArrangedSubview(self.summaryStrip)
             self.addArrangedSubview(self.detailsView)
+            stats.widthAnchor.constraint(equalTo: self.widthAnchor, constant: -horizontalInset).isActive = true
+            self.summaryStrip.widthAnchor.constraint(equalTo: self.widthAnchor, constant: -horizontalInset).isActive = true
+            self.detailsView.widthAnchor.constraint(equalTo: self.widthAnchor, constant: -horizontalInset).isActive = true
         case .host:
             let stats = self.hostStats()
             self.addArrangedSubview(stats)
+            stats.widthAnchor.constraint(equalTo: self.widthAnchor, constant: -horizontalInset).isActive = true
         }
         
         self.addArrangedSubview(self.separator)
+        self.separator.widthAnchor.constraint(equalTo: self.widthAnchor, constant: -horizontalInset).isActive = true
     }
     
     required init?(coder: NSCoder) {
@@ -716,6 +738,12 @@ private class RemoteItemView: NSStackView {
     
     public func setLast(_ isLast: Bool) {
         self.separator.isHidden = isLast
+        self.edgeInsets = NSEdgeInsets(
+            top: Constants.Popup.margins,
+            left: Constants.Popup.margins,
+            bottom: isLast ? Constants.Popup.margins : 0,
+            right: Constants.Popup.margins
+        )
     }
 }
 
@@ -739,10 +767,11 @@ private class RemoteMachineDetailsView: NSStackView {
         super.init(frame: .zero)
         
         self.orientation = .vertical
+        self.alignment = .leading
         self.distribution = .fill
         self.spacing = 6
         self.translatesAutoresizingMaskIntoConstraints = false
-        self.edgeInsets = NSEdgeInsets(top: 6, left: 0, bottom: 8, right: 0)
+        self.edgeInsets = NSEdgeInsets(top: 6, left: 0, bottom: 2, right: 0)
         
         for section in [
             self.systemSection,
