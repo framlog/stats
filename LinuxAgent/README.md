@@ -1,6 +1,6 @@
 # Stats Linux Agent (`stats-agent`)
 
-Lightweight, zero-dependency Linux telemetry daemon designed to stream live system metrics directly to the macOS **Stats** app via the extended **Remote** module — no cloud account required.
+Lightweight, zero-dependency Linux telemetry daemon (Python 3.12+) designed to stream live system metrics directly to the macOS **Stats** app via the extended **Remote** module — no cloud account required. Supports both `.toml` and `.json` configuration files via stdlib `tomllib`/`json`.
 
 ## Architecture
 

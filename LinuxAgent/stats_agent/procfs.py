@@ -1,8 +1,8 @@
-"""Deep Linux kernel and hardware readers (/proc, /sys, statvfs, GPU).
+"""Deep Linux kernel and hardware readers (/proc, /sys, statvfs, NVML/DRM GPU).
 
 Design notes (APOSD):
 - Hides all Linux procfs/sysfs file formats, edge cases, and vendor quirks
-  behind small, clean dataclasses.
+  behind small, immutable slotted dataclasses.
 - Defines errors out of existence: vanishing PIDs, missing hwmon labels,
   absent GPUs, or restricted sysfs files return safe empty/None values instead
   of throwing exceptions into the sampling loop.
@@ -22,9 +22,8 @@ import socket
 import struct
 import subprocess
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
 
 
 # Filesystems that represent kernel virtual state or container layers rather than real storage.
@@ -99,7 +98,7 @@ _CLOCK_TICKS = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 _PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CpuTicks:
     user: int
     nice: int
@@ -128,13 +127,13 @@ class CpuTicks:
         return self.total - self.idle - self.iowait
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CpuStatSample:
     aggregate: CpuTicks
-    per_core: List[CpuTicks]
+    per_core: list[CpuTicks]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LoadAverage:
     load1: float
     load5: float
@@ -143,7 +142,7 @@ class LoadAverage:
     procs_total: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MemorySample:
     total: int
     used: int
@@ -153,10 +152,10 @@ class MemorySample:
     buffers: int
     swap_total: int
     swap_used: int
-    pressure: Optional[float] = None
+    pressure: float | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MountSample:
     id: str
     device: str
@@ -168,23 +167,23 @@ class MountSample:
     free: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DiskIoCounter:
     read_bytes: int
     write_bytes: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class NetInterfaceCounter:
     name: str
     rx_bytes: int
     tx_bytes: int
     up: bool
-    speed_mbps: Optional[int]
-    ipv4: Optional[str]
+    speed_mbps: int | None
+    ipv4: str | None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SensorReading:
     id: str
     name: str
@@ -193,20 +192,20 @@ class SensorReading:
     unit: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GpuReading:
     id: str
     name: str
     utilization: float  # 0.0 .. 1.0
-    memory_used: Optional[int] = None
-    memory_total: Optional[int] = None
-    temperature: Optional[float] = None
-    power_watts: Optional[float] = None
-    power_limit_watts: Optional[float] = None
-    fan_percent: Optional[float] = None
+    memory_used: int | None = None
+    memory_total: int | None = None
+    temperature: float | None = None
+    power_watts: float | None = None
+    power_limit_watts: float | None = None
+    fan_percent: float | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ProcessSample:
     pid: int
     name: str
@@ -215,7 +214,7 @@ class ProcessSample:
     memory_bytes: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StaticSystemInfo:
     hostname: str
     os_name: str
@@ -228,16 +227,16 @@ class StaticSystemInfo:
     logical_cores: int
 
 
-def _read_text(path: Path) -> Optional[str]:
+def _read_text(path: Path) -> str | None:
     try:
         return path.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         return None
 
 
-def _read_float(path: Path) -> Optional[float]:
+def _read_float(path: Path) -> float | None:
     raw = _read_text(path)
-    if raw is None or raw == "":
+    if not raw:
         return None
     try:
         return float(raw)
@@ -245,9 +244,9 @@ def _read_float(path: Path) -> Optional[float]:
         return None
 
 
-def _read_int(path: Path) -> Optional[int]:
+def _read_int(path: Path) -> int | None:
     raw = _read_text(path)
-    if raw is None or raw == "":
+    if not raw:
         return None
     try:
         return int(raw)
@@ -259,9 +258,9 @@ def _unescape_mount_path(path: str) -> str:
     return _OCTAL_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 8)), path)
 
 
-def parse_os_release(content: str) -> Tuple[str, str]:
+def parse_os_release(content: str) -> tuple[str, str]:
     """Parse /etc/os-release into (os_name, os_version)."""
-    values: Dict[str, str] = {}
+    values: dict[str, str] = {}
     for raw_line in content.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -275,20 +274,18 @@ def parse_os_release(content: str) -> Tuple[str, str]:
     name = values.get("NAME") or values.get("ID") or "Linux"
     version = values.get("VERSION_ID") or values.get("VERSION") or ""
     if not version and "PRETTY_NAME" in values:
-        pretty = values["PRETTY_NAME"]
-        if pretty.startswith(name):
-            version = pretty[len(name):].strip()
+        version = values["PRETTY_NAME"].removeprefix(name).strip()
     return name, version
 
 
-def parse_cpuinfo(content: str) -> Tuple[str, int, int]:
+def parse_cpuinfo(content: str) -> tuple[str, int, int]:
     """Parse /proc/cpuinfo into (model_name, physical_cores, logical_cores)."""
     model_name = ""
     logical = 0
-    physical_pairs = set()
-    current_phys: Optional[str] = None
-    current_core: Optional[str] = None
-    reported_cpu_cores: Optional[int] = None
+    physical_pairs: set[tuple[str, str]] = set()
+    current_phys: str | None = None
+    current_core: str | None = None
+    reported_cpu_cores: int | None = None
 
     for raw_line in content.splitlines():
         line = raw_line.strip()
@@ -300,21 +297,21 @@ def parse_cpuinfo(content: str) -> Tuple[str, int, int]:
             continue
         if ":" not in line:
             continue
-        key, val = [part.strip() for part in line.split(":", 1)]
-        low = key.lower()
-        if low == "processor":
-            logical += 1
-        elif low in ("model name", "hardware", "model") and not model_name:
-            model_name = val
-        elif low == "physical id":
-            current_phys = val
-        elif low == "core id":
-            current_core = val
-        elif low == "cpu cores" and reported_cpu_cores is None:
-            try:
-                reported_cpu_cores = int(val)
-            except ValueError:
-                pass
+        key, val = (part.strip() for part in line.split(":", 1))
+        match key.lower():
+            case "processor":
+                logical += 1
+            case "model name" | "hardware" | "model" if not model_name:
+                model_name = val
+            case "physical id":
+                current_phys = val
+            case "core id":
+                current_core = val
+            case "cpu cores" if reported_cpu_cores is None:
+                try:
+                    reported_cpu_cores = int(val)
+                except ValueError:
+                    pass
 
     if current_phys is not None and current_core is not None:
         physical_pairs.add((current_phys, current_core))
@@ -325,10 +322,10 @@ def parse_cpuinfo(content: str) -> Tuple[str, int, int]:
     return model_name or platform.processor() or "Linux CPU", physical, logical
 
 
-def parse_proc_stat(content: str) -> Optional[CpuStatSample]:
+def parse_proc_stat(content: str) -> CpuStatSample | None:
     """Parse /proc/stat CPU tick lines into aggregate and per-core CpuTicks."""
-    aggregate: Optional[CpuTicks] = None
-    per_core: List[Tuple[int, CpuTicks]] = []
+    aggregate: CpuTicks | None = None
+    per_core: list[tuple[int, CpuTicks]] = []
 
     for line in content.splitlines():
         if not line.startswith("cpu"):
@@ -346,8 +343,10 @@ def parse_proc_stat(content: str) -> Optional[CpuStatSample]:
         ticks = CpuTicks(*nums[:8])
         if label == "cpu":
             aggregate = ticks
-        elif label[3:].isdigit():
-            per_core.append((int(label[3:]), ticks))
+        else:
+            suffix = label.removeprefix("cpu")
+            if suffix.isdigit():
+                per_core.append((int(suffix), ticks))
 
     if aggregate is None:
         return None
@@ -355,7 +354,7 @@ def parse_proc_stat(content: str) -> Optional[CpuStatSample]:
     return CpuStatSample(aggregate=aggregate, per_core=[t for _, t in per_core])
 
 
-def parse_loadavg(content: str) -> Optional[LoadAverage]:
+def parse_loadavg(content: str) -> LoadAverage | None:
     """Parse /proc/loadavg."""
     parts = content.strip().split()
     if len(parts) < 4:
@@ -374,9 +373,9 @@ def parse_loadavg(content: str) -> Optional[LoadAverage]:
         return None
 
 
-def parse_meminfo(content: str, psi_content: Optional[str] = None) -> Optional[MemorySample]:
+def parse_meminfo(content: str, psi_content: str | None = None) -> MemorySample | None:
     """Parse /proc/meminfo (and optional /proc/pressure/memory) into MemorySample."""
-    values_kb: Dict[str, int] = {}
+    values_kb: dict[str, int] = {}
     for line in content.splitlines():
         if ":" not in line:
             continue
@@ -406,9 +405,7 @@ def parse_meminfo(content: str, psi_content: Optional[str] = None) -> Optional[M
     swap_free_kb = values_kb.get("SwapFree", 0)
     swap_used_kb = max(0, swap_total_kb - swap_free_kb)
 
-    pressure: Optional[float] = None
-    if psi_content:
-        pressure = parse_psi_some_avg10(psi_content)
+    pressure = parse_psi_some_avg10(psi_content) if psi_content else None
 
     return MemorySample(
         total=total_kb * 1024,
@@ -423,23 +420,23 @@ def parse_meminfo(content: str, psi_content: Optional[str] = None) -> Optional[M
     )
 
 
-def parse_psi_some_avg10(content: str) -> Optional[float]:
+def parse_psi_some_avg10(content: str) -> float | None:
     """Extract normalized 0..1 pressure ratio from /proc/pressure/memory 'some avg10=...'."""
     for line in content.splitlines():
         if line.startswith("some "):
             for token in line.split():
                 if token.startswith("avg10="):
                     try:
-                        pct = float(token.split("=", 1)[1])
+                        pct = float(token.removeprefix("avg10="))
                         return max(0.0, min(1.0, pct / 100.0))
                     except ValueError:
                         return None
     return None
 
 
-def parse_diskstats(content: str) -> Dict[str, DiskIoCounter]:
+def parse_diskstats(content: str) -> dict[str, DiskIoCounter]:
     """Parse /proc/diskstats into device_name -> DiskIoCounter."""
-    result: Dict[str, DiskIoCounter] = {}
+    result: dict[str, DiskIoCounter] = {}
     for line in content.splitlines():
         parts = line.split()
         if len(parts) < 10:
@@ -457,9 +454,9 @@ def parse_diskstats(content: str) -> Dict[str, DiskIoCounter]:
     return result
 
 
-def parse_net_dev(content: str) -> Dict[str, Tuple[int, int]]:
+def parse_net_dev(content: str) -> dict[str, tuple[int, int]]:
     """Parse /proc/net/dev into iface -> (rx_bytes, tx_bytes)."""
-    result: Dict[str, Tuple[int, int]] = {}
+    result: dict[str, tuple[int, int]] = {}
     for line in content.splitlines()[2:]:
         if ":" not in line:
             continue
@@ -477,11 +474,11 @@ def parse_net_dev(content: str) -> Dict[str, Tuple[int, int]]:
     return result
 
 
-def parse_nvidia_smi_csv(content: str) -> List[GpuReading]:
+def parse_nvidia_smi_csv(content: str) -> list[GpuReading]:
     """Parse nvidia-smi CSV output into GpuReading entries."""
-    gpus: List[GpuReading] = []
+    gpus: list[GpuReading] = []
 
-    def opt_float(raw: str) -> Optional[float]:
+    def opt_float(raw: str) -> float | None:
         text = raw.strip()
         if not text or text.upper() in ("N/A", "[N/A]", "[NOT SUPPORTED]"):
             return None
@@ -525,8 +522,12 @@ def parse_nvidia_smi_csv(content: str) -> List[GpuReading]:
     return gpus
 
 
-def parse_proc_pid_stat(stat_text: str, statm_text: Optional[str], page_size: int = _PAGE_SIZE) -> Optional[ProcessSample]:
-    """Parse /proc/<pid>/stat and /proc/<pid>/statm safely (handles parens/spaces in comm)."""
+def parse_proc_pid_stat(
+    stat_text: str,
+    statm_text: str | None = None,
+    page_size: int = _PAGE_SIZE,
+) -> ProcessSample | None:
+    """Parse /proc/<pid>/stat (and optional statm) safely (handles parens/spaces in comm)."""
     rparen = stat_text.rfind(")")
     lparen = stat_text.find("(")
     if lparen == -1 or rparen == -1 or rparen <= lparen:
@@ -537,7 +538,7 @@ def parse_proc_pid_stat(stat_text: str, statm_text: Optional[str], page_size: in
         return None
     name = stat_text[lparen + 1:rparen]
     after = stat_text[rparen + 2:].split()
-    # In /proc/[pid]/stat, after ') ': index 0 is state, index 11 is utime, index 12 is stime.
+    # In /proc/[pid]/stat, after ') ': index 0 is state, index 11 is utime, index 12 is stime, index 21 is rss.
     if len(after) < 13:
         return None
     state = after[0]
@@ -590,10 +591,10 @@ class _NvmlClient:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._lib: Optional[ctypes.CDLL] = None
-        self._handles: List[Tuple[int, ctypes.c_void_p, str]] = []
+        self._lib: ctypes.CDLL | None = None
+        self._handles: list[tuple[int, ctypes.c_void_p, str]] = []
         self._initialized = False
-        self._available: Optional[bool] = None
+        self._available: bool | None = None
 
     def _ensure_init(self) -> bool:
         if self._available is not None:
@@ -651,7 +652,6 @@ class _NvmlClient:
             return False
 
         self._lib = lib
-        self._init_fn = init_fn
         self._shutdown_fn = shutdown_fn
         self._util_fn = util_fn
         self._mem_fn = mem_fn
@@ -667,7 +667,7 @@ class _NvmlClient:
             self.close()
             return False
 
-        handles: List[Tuple[int, ctypes.c_void_p, str]] = []
+        handles: list[tuple[int, ctypes.c_void_p, str]] = []
         for idx in range(count.value):
             handle = ctypes.c_void_p()
             if handle_fn(idx, ctypes.byref(handle)) != self.NVML_SUCCESS:
@@ -684,42 +684,42 @@ class _NvmlClient:
         self._available = True
         return True
 
-    def read(self) -> Optional[List[GpuReading]]:
+    def read(self) -> list[GpuReading] | None:
         """Return GPU readings via NVML, or None if NVML is unavailable (caller may fall back)."""
         with self._lock:
             if not self._ensure_init():
                 return None
-            out: List[GpuReading] = []
+            out: list[GpuReading] = []
             for idx, handle, gpu_name in self._handles:
                 util = _NvmlUtilization()
                 if self._util_fn(handle, ctypes.byref(util)) != self.NVML_SUCCESS:
                     continue
 
                 mem = _NvmlMemory()
-                mem_used: Optional[int] = None
-                mem_total: Optional[int] = None
+                mem_used: int | None = None
+                mem_total: int | None = None
                 if self._mem_fn(handle, ctypes.byref(mem)) == self.NVML_SUCCESS:
                     mem_used = int(mem.used)
                     mem_total = int(mem.total)
 
                 temp_val = ctypes.c_uint(0)
-                temp: Optional[float] = None
+                temp: float | None = None
                 if self._temp_fn(handle, self.NVML_TEMPERATURE_GPU, ctypes.byref(temp_val)) == self.NVML_SUCCESS:
                     temp = float(temp_val.value)
 
-                power: Optional[float] = None
+                power: float | None = None
                 if self._power_fn is not None:
                     pwr_mw = ctypes.c_uint(0)
                     if self._power_fn(handle, ctypes.byref(pwr_mw)) == self.NVML_SUCCESS:
                         power = round(pwr_mw.value / 1000.0, 1)
 
-                power_limit: Optional[float] = None
+                power_limit: float | None = None
                 if self._limit_fn is not None:
                     lim_mw = ctypes.c_uint(0)
                     if self._limit_fn(handle, ctypes.byref(lim_mw)) == self.NVML_SUCCESS:
                         power_limit = round(lim_mw.value / 1000.0, 1)
 
-                fan: Optional[float] = None
+                fan: float | None = None
                 if self._fan_fn is not None:
                     fan_pct = ctypes.c_uint(0)
                     if self._fan_fn(handle, ctypes.byref(fan_pct)) == self.NVML_SUCCESS:
@@ -771,7 +771,7 @@ class LinuxProcReader:
         """Release any native handles (e.g. NVML)."""
         self._nvml.close()
 
-    def read_static_info(self, machine_name: Optional[str] = None) -> StaticSystemInfo:
+    def read_static_info(self, machine_name: str | None = None) -> StaticSystemInfo:
         hostname = machine_name or socket.gethostname()
         os_content = _read_text(self.etc / "os-release") or ""
         os_name, os_version = parse_os_release(os_content)
@@ -802,17 +802,17 @@ class LinuxProcReader:
             logical_cores=log_cores,
         )
 
-    def read_cpu_stat(self) -> Optional[CpuStatSample]:
+    def read_cpu_stat(self) -> CpuStatSample | None:
         content = _read_text(self.proc / "stat")
         return parse_proc_stat(content) if content else None
 
-    def read_cpu_frequency_mhz(self) -> Optional[float]:
+    def read_cpu_frequency_mhz(self) -> float | None:
         cpu_dir = self.sys / "devices" / "system" / "cpu"
-        freqs: List[float] = []
+        freqs: list[float] = []
         if cpu_dir.is_dir():
             for entry in cpu_dir.iterdir():
-                name = entry.name
-                if not name.startswith("cpu") or not name[3:].isdigit():
+                suffix = entry.name.removeprefix("cpu")
+                if suffix == entry.name or not suffix.isdigit():
                     continue
                 khz = _read_float(entry / "cpufreq" / "scaling_cur_freq")
                 if khz and khz > 0:
@@ -832,11 +832,11 @@ class LinuxProcReader:
             return round(sum(freqs) / len(freqs), 1)
         return None
 
-    def read_loadavg(self) -> Optional[LoadAverage]:
+    def read_loadavg(self) -> LoadAverage | None:
         content = _read_text(self.proc / "loadavg")
         return parse_loadavg(content) if content else None
 
-    def read_uptime(self) -> Optional[float]:
+    def read_uptime(self) -> float | None:
         content = _read_text(self.proc / "uptime")
         if not content:
             return None
@@ -845,20 +845,20 @@ class LinuxProcReader:
         except (ValueError, IndexError):
             return None
 
-    def read_memory(self) -> Optional[MemorySample]:
+    def read_memory(self) -> MemorySample | None:
         content = _read_text(self.proc / "meminfo")
         if not content:
             return None
         psi = _read_text(self.proc / "pressure" / "memory")
         return parse_meminfo(content, psi_content=psi)
 
-    def read_mounts(self) -> List[MountSample]:
+    def read_mounts(self) -> list[MountSample]:
         content = _read_text(self.proc / "mounts")
         if not content:
             return []
 
         # Deduplicate bind mounts by canonical device; prefer "/" or the shortest mount path.
-        by_device: Dict[str, Tuple[str, str, str, str]] = {}
+        by_device: dict[str, tuple[str, str, str, str]] = {}
         for line in content.splitlines():
             parts = line.split()
             if len(parts) < 3:
@@ -881,7 +881,7 @@ class LinuxProcReader:
                 if mount_point == "/" or (prev_mount != "/" and len(mount_point) < len(prev_mount)):
                     by_device[canonical_dev] = (device, canonical_dev, mount_point, fs_type)
 
-        mounts: List[MountSample] = []
+        mounts: list[MountSample] = []
         for device, canonical_dev, mount_point, fs_type in by_device.values():
             try:
                 st = os.statvfs(mount_point)
@@ -909,19 +909,19 @@ class LinuxProcReader:
         mounts.sort(key=lambda m: (0 if m.mount_point == "/" else 1, m.mount_point))
         return mounts
 
-    def read_diskstats(self) -> Dict[str, DiskIoCounter]:
+    def read_diskstats(self) -> dict[str, DiskIoCounter]:
         content = _read_text(self.proc / "diskstats")
         return parse_diskstats(content) if content else {}
 
-    def read_network(self) -> List[NetInterfaceCounter]:
+    def read_network(self) -> list[NetInterfaceCounter]:
         content = _read_text(self.proc / "net" / "dev")
         if not content:
             return []
         raw_counters = parse_net_dev(content)
 
         net_root = self.sys / "class" / "net"
-        primary: List[NetInterfaceCounter] = []
-        fallback: List[NetInterfaceCounter] = []
+        primary: list[NetInterfaceCounter] = []
+        fallback: list[NetInterfaceCounter] = []
 
         for iface, (rx_bytes, tx_bytes) in raw_counters.items():
             if iface == "lo":
@@ -940,7 +940,7 @@ class LinuxProcReader:
                 speed_mbps=speed,
                 ipv4=ipv4,
             )
-            if any(iface.startswith(prefix) for prefix in VIRTUAL_NET_PREFIXES):
+            if iface.startswith(VIRTUAL_NET_PREFIXES):
                 fallback.append(counter)
             else:
                 primary.append(counter)
@@ -949,21 +949,19 @@ class LinuxProcReader:
         selected.sort(key=lambda c: (0 if c.up else 1, 0 if c.ipv4 else 1, c.name))
         return selected
 
-    def _read_ipv4(self, iface: str) -> Optional[str]:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            packed = struct.pack("256s", iface.encode("utf-8")[:15])
-            info = fcntl.ioctl(sock.fileno(), SIOCGIFADDR, packed)
-            return socket.inet_ntoa(info[20:24])
-        except OSError:
-            return None
-        finally:
-            sock.close()
+    def _read_ipv4(self, iface: str) -> str | None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            try:
+                packed = struct.pack("256s", iface.encode("utf-8")[:15])
+                info = fcntl.ioctl(sock.fileno(), SIOCGIFADDR, packed)
+                return socket.inet_ntoa(info[20:24])
+            except OSError:
+                return None
 
-    def read_sensors(self) -> Tuple[List[SensorReading], Optional[float]]:
+    def read_sensors(self) -> tuple[list[SensorReading], float | None]:
         """Read hwmon (and thermal_zone fallback) sensors; return (sensors, primary_cpu_temp)."""
-        readings: List[SensorReading] = []
-        cpu_temp: Optional[float] = None
+        readings: list[SensorReading] = []
+        cpu_temp: float | None = None
         hwmon_root = self.sys / "class" / "hwmon"
 
         if hwmon_root.is_dir():
@@ -1009,18 +1007,17 @@ class LinuxProcReader:
                         cpu_temp = round(celsius, 1)
 
         if cpu_temp is None:
-            first_temp = next((r.value for r in readings if r.category == "temperature"), None)
-            cpu_temp = first_temp
+            cpu_temp = next((r.value for r in readings if r.category == "temperature"), None)
 
         return self._deduplicate_sensor_names(readings), cpu_temp
 
     @staticmethod
-    def _deduplicate_sensor_names(readings: List[SensorReading]) -> List[SensorReading]:
-        counts: Dict[str, int] = {}
+    def _deduplicate_sensor_names(readings: list[SensorReading]) -> list[SensorReading]:
+        counts: dict[str, int] = {}
         for r in readings:
             counts[r.name] = counts.get(r.name, 0) + 1
-        seen: Dict[str, int] = {}
-        result: List[SensorReading] = []
+        seen: dict[str, int] = {}
+        result: list[SensorReading] = []
         for r in readings:
             if counts[r.name] > 1:
                 idx = seen.get(r.name, 0) + 1
@@ -1038,8 +1035,8 @@ class LinuxProcReader:
                 result.append(r)
         return result
 
-    def _read_hwmon_dir(self, hwmon: Path, driver: str) -> List[SensorReading]:
-        out: List[SensorReading] = []
+    def _read_hwmon_dir(self, hwmon: Path, driver: str) -> list[SensorReading]:
+        out: list[SensorReading] = []
         try:
             entries = sorted(hwmon.iterdir(), key=lambda p: p.name)
         except OSError:
@@ -1048,7 +1045,7 @@ class LinuxProcReader:
         for entry in entries:
             fname = entry.name
             if fname.startswith("temp") and fname.endswith("_input"):
-                prefix = fname[:-6]
+                prefix = fname.removesuffix("_input")
                 raw = _read_float(entry)
                 if raw is None:
                     continue
@@ -1067,7 +1064,7 @@ class LinuxProcReader:
                     )
                 )
             elif fname.startswith("fan") and fname.endswith("_input"):
-                prefix = fname[:-6]
+                prefix = fname.removesuffix("_input")
                 rpm = _read_float(entry)
                 if rpm is None or rpm < 0 or rpm > 25000:
                     continue
@@ -1083,11 +1080,13 @@ class LinuxProcReader:
                     )
                 )
             elif fname.startswith("power") and fname.endswith(("_average", "_input")):
-                suffix_len = 8 if fname.endswith("_average") else 6
-                prefix = fname[:-suffix_len]
-                # Prefer power*_average when both exist.
-                if fname.endswith("_input") and (hwmon / f"{prefix}_average").exists():
-                    continue
+                if fname.endswith("_average"):
+                    prefix = fname.removesuffix("_average")
+                else:
+                    prefix = fname.removesuffix("_input")
+                    # Prefer power*_average when both exist.
+                    if (hwmon / f"{prefix}_average").exists():
+                        continue
                 uw = _read_float(entry)
                 if uw is None or uw < 0:
                     continue
@@ -1106,7 +1105,7 @@ class LinuxProcReader:
         return out
 
     @staticmethod
-    def _format_sensor_name(driver: str, label: Optional[str], fallback: str) -> str:
+    def _format_sensor_name(driver: str, label: str | None, fallback: str) -> str:
         friendly_driver = {
             "k10temp": "CPU",
             "coretemp": "CPU",
@@ -1121,13 +1120,10 @@ class LinuxProcReader:
             return f"{friendly_driver} {label}"
         return f"{friendly_driver} {fallback}"
 
-    def read_gpus(self) -> List[GpuReading]:
-        gpus: List[GpuReading] = []
-        gpus.extend(self._read_nvidia_gpus())
-        gpus.extend(self._read_amd_drm_gpus())
-        return gpus
+    def read_gpus(self) -> list[GpuReading]:
+        return self._read_nvidia_gpus() + self._read_amd_drm_gpus()
 
-    def _read_nvidia_gpus(self) -> List[GpuReading]:
+    def _read_nvidia_gpus(self) -> list[GpuReading]:
         nvml_gpus = self._nvml.read()
         if nvml_gpus is not None:
             return nvml_gpus
@@ -1157,15 +1153,15 @@ class LinuxProcReader:
             return []
         return parse_nvidia_smi_csv(proc.stdout)
 
-    def _read_amd_drm_gpus(self) -> List[GpuReading]:
+    def _read_amd_drm_gpus(self) -> list[GpuReading]:
         drm_root = self.sys / "class" / "drm"
         if not drm_root.is_dir():
             return []
 
-        gpus: List[GpuReading] = []
+        gpus: list[GpuReading] = []
         for entry in sorted(drm_root.iterdir(), key=lambda p: p.name):
-            name = entry.name
-            if not name.startswith("card") or not name[4:].isdigit():
+            suffix = entry.name.removeprefix("card")
+            if suffix == entry.name or not suffix.isdigit():
                 continue
             device = entry / "device"
             vendor = (_read_text(device / "vendor") or "").lower()
@@ -1178,9 +1174,9 @@ class LinuxProcReader:
             vram_used = _read_int(device / "mem_info_vram_used")
             vram_total = _read_int(device / "mem_info_vram_total")
 
-            temp: Optional[float] = None
-            power: Optional[float] = None
-            power_cap: Optional[float] = None
+            temp: float | None = None
+            power: float | None = None
+            power_cap: float | None = None
             hwmon_dir = device / "hwmon"
             if hwmon_dir.is_dir():
                 for child in sorted(hwmon_dir.iterdir(), key=lambda p: p.name):
@@ -1197,10 +1193,10 @@ class LinuxProcReader:
                         if cap_raw is not None:
                             power_cap = round(cap_raw / 1_000_000.0, 1)
 
-            gpu_label = _read_text(device / "product_name") or f"AMD GPU ({name})"
+            gpu_label = _read_text(device / "product_name") or f"AMD GPU ({entry.name})"
             gpus.append(
                 GpuReading(
-                    id=f"amd-{name}",
+                    id=f"amd-{entry.name}",
                     name=gpu_label,
                     utilization=max(0.0, min(1.0, busy / 100.0)),
                     memory_used=vram_used,
@@ -1212,9 +1208,9 @@ class LinuxProcReader:
             )
         return gpus
 
-    def read_processes(self) -> Dict[int, ProcessSample]:
+    def read_processes(self) -> dict[int, ProcessSample]:
         """Scan /proc/<pid>/stat in a single file open per PID (RSS comes from field 24)."""
-        procs: Dict[int, ProcessSample] = {}
+        procs: dict[int, ProcessSample] = {}
         try:
             entries = os.scandir(self.proc)
         except OSError:
@@ -1229,7 +1225,7 @@ class LinuxProcReader:
                         stat_text = fh.read()
                 except OSError:
                     continue
-                sample = parse_proc_pid_stat(stat_text, None)
+                sample = parse_proc_pid_stat(stat_text)
                 if sample is not None:
                     procs[sample.pid] = sample
         return procs

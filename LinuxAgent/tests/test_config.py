@@ -57,6 +57,31 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(id1, id2)
             self.assertEqual(len(id1), 36)
 
+    def test_toml_config_file_with_comments_and_slots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            toml_file = root / "config.toml"
+            toml_file.write_text(
+                '# Linux dev machine agent config\n'
+                'host = "0.0.0.0"\n'
+                'port = 9199\n'
+                'interval = 1.5\n'
+                'idle_interval = 10.0\n'
+                'sensor_interval = 4.0\n'
+                'name = "devbox-toml"\n'
+                'enable_gpu = false\n',
+                encoding="utf-8",
+            )
+            cfg = load_config(env={}, config_path=str(toml_file), state_dir=root / "state")
+            self.assertEqual(cfg.host, "0.0.0.0")
+            self.assertEqual(cfg.port, 9199)
+            self.assertEqual(cfg.interval, 1.5)
+            self.assertEqual(cfg.idle_interval, 10.0)
+            self.assertEqual(cfg.sensor_interval, 4.0)
+            self.assertEqual(cfg.machine_name, "devbox-toml")
+            self.assertFalse(cfg.enable_gpu)
+            self.assertFalse(hasattr(cfg, "__dict__"))
+
 
 if __name__ == "__main__":
     unittest.main()

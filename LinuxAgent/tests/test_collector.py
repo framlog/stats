@@ -1,7 +1,8 @@
 """Unit tests for MetricCollector delta math, counter regression, and pub/sub."""
 
+from __future__ import annotations
+
 import unittest
-from typing import Dict, List, Optional, Tuple
 
 from stats_agent.collector import MetricCollector
 from stats_agent.config import AgentConfig
@@ -26,7 +27,7 @@ class FakeProcReader:
     def __init__(self) -> None:
         self.clock_ticks = 100
         self.step = 0
-        self.calls: Dict[str, int] = {
+        self.calls: dict[str, int] = {
             "freq": 0,
             "sensors": 0,
             "gpus": 0,
@@ -37,7 +38,7 @@ class FakeProcReader:
     def close(self) -> None:
         self.calls["close"] += 1
 
-    def read_static_info(self, machine_name: Optional[str] = None) -> StaticSystemInfo:
+    def read_static_info(self, machine_name: str | None = None) -> StaticSystemInfo:
         return StaticSystemInfo(
             hostname=machine_name or "devbox",
             os_name="Ubuntu",
@@ -50,7 +51,7 @@ class FakeProcReader:
             logical_cores=2,
         )
 
-    def read_cpu_stat(self) -> Optional[CpuStatSample]:
+    def read_cpu_stat(self) -> CpuStatSample | None:
         if self.step == 0:
             agg = CpuTicks(100, 0, 50, 850, 0, 0, 0, 0)
             c0 = CpuTicks(50, 0, 25, 425, 0, 0, 0, 0)
@@ -62,17 +63,17 @@ class FakeProcReader:
             c1 = CpuTicks(100, 0, 50, 875, 25, 0, 0, 0)
         return CpuStatSample(aggregate=agg, per_core=[c0, c1])
 
-    def read_cpu_frequency_mhz(self) -> Optional[float]:
+    def read_cpu_frequency_mhz(self) -> float | None:
         self.calls["freq"] += 1
         return 3800.0
 
-    def read_loadavg(self) -> Optional[LoadAverage]:
+    def read_loadavg(self) -> LoadAverage | None:
         return LoadAverage(1.5, 1.1, 0.9, 2, 320)
 
-    def read_uptime(self) -> Optional[float]:
+    def read_uptime(self) -> float | None:
         return 86400.0 + self.step * 2.0
 
-    def read_memory(self) -> Optional[MemorySample]:
+    def read_memory(self) -> MemorySample | None:
         return MemorySample(
             total=16_000_000_000,
             used=8_000_000_000,
@@ -85,7 +86,7 @@ class FakeProcReader:
             pressure=0.02,
         )
 
-    def read_mounts(self) -> List[MountSample]:
+    def read_mounts(self) -> list[MountSample]:
         return [
             MountSample(
                 id="/",
@@ -99,7 +100,7 @@ class FakeProcReader:
             )
         ]
 
-    def read_diskstats(self) -> Dict[str, DiskIoCounter]:
+    def read_diskstats(self) -> dict[str, DiskIoCounter]:
         if self.step == 0:
             return {"nvme0n1p2": DiskIoCounter(read_bytes=10_000, write_bytes=20_000)}
         if self.step == 1:
@@ -107,7 +108,7 @@ class FakeProcReader:
         # Step 2 tests counter regression (reset to smaller value).
         return {"nvme0n1p2": DiskIoCounter(read_bytes=1_000, write_bytes=2_000)}
 
-    def read_network(self) -> List[NetInterfaceCounter]:
+    def read_network(self) -> list[NetInterfaceCounter]:
         rx = 1_000_000 if self.step == 0 else 3_000_000
         tx = 500_000 if self.step == 0 else 1_500_000
         return [
@@ -121,14 +122,14 @@ class FakeProcReader:
             )
         ]
 
-    def read_sensors(self) -> Tuple[List[SensorReading], Optional[float]]:
+    def read_sensors(self) -> tuple[list[SensorReading], float | None]:
         self.calls["sensors"] += 1
         return (
             [SensorReading(id="hwmon0:temp1", name="CPU Tctl", category="temperature", value=55.0, unit="C")],
             55.0,
         )
 
-    def read_gpus(self) -> List[GpuReading]:
+    def read_gpus(self) -> list[GpuReading]:
         self.calls["gpus"] += 1
         return [
             GpuReading(
@@ -144,7 +145,7 @@ class FakeProcReader:
             )
         ]
 
-    def read_processes(self) -> Dict[int, ProcessSample]:
+    def read_processes(self) -> dict[int, ProcessSample]:
         self.calls["processes"] += 1
         j = 100 if self.step == 0 else 250
         return {

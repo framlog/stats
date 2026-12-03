@@ -54,8 +54,8 @@ if [[ "$(uname -s)" != "Linux" ]]; then
     exit 1
 fi
 
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "python3 (3.8+) is required." >&2
+if ! command -v python3 >/dev/null 2>&1 || ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)'; then
+    echo "python3 (3.12+) is required." >&2
     exit 1
 fi
 

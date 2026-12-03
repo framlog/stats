@@ -1,4 +1,4 @@
-"""CLI entrypoint and signal lifecycle for stats-agent."""
+"""CLI entrypoint and signal lifecycle for stats-agent (Python 3.12+)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import logging
 import signal
 import sys
 import threading
-from typing import List, Optional
 
 from . import __version__
 from .collector import MetricCollector
@@ -27,10 +26,10 @@ from .server import StatsAgentHTTPServer
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="stats-agent",
-        description="Lightweight Linux telemetry agent for Stats Remote.",
+        description="Lightweight Linux telemetry agent for Stats Remote (requires Python 3.12+).",
     )
     parser.add_argument("--version", action="version", version=f"stats-agent {__version__}")
-    parser.add_argument("--config", help="Path to optional JSON configuration file")
+    parser.add_argument("--config", help="Path to optional TOML or JSON configuration file")
     parser.add_argument("--host", help=f"Bind address (default: {DEFAULT_HOST})")
     parser.add_argument("--port", type=int, help=f"Bind port (default: {DEFAULT_PORT})")
     parser.add_argument("--interval", type=float, help=f"Active sampling interval in seconds (default: {DEFAULT_INTERVAL})")
@@ -51,7 +50,11 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
+    if sys.version_info < (3, 12):
+        sys.stderr.write(f"stats-agent requires Python 3.12+, found {sys.version.split()[0]}\n")
+        return 1
+
     parser = build_parser()
     args = parser.parse_args(argv)
 

@@ -18,7 +18,8 @@ import logging
 import queue
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from collections.abc import Callable
+from typing import Any
 
 from .config import AgentConfig
 from .procfs import (
@@ -34,8 +35,10 @@ from .procfs import (
 
 LOGGER = logging.getLogger("stats_agent.collector")
 
+type SubscriberQueue = queue.Queue[str | None]
 
-def _compute_cpu_ratios(prev: CpuTicks, curr: CpuTicks) -> Tuple[float, float, float, float, float]:
+
+def _compute_cpu_ratios(prev: CpuTicks, curr: CpuTicks) -> tuple[float, float, float, float, float]:
     """Return (total_usage, user, system, iowait, idle) in 0.0..1.0."""
     d_user = max(0, (curr.user - prev.user) + (curr.nice - prev.nice))
     d_sys = max(0, (curr.system - prev.system) + (curr.irq - prev.irq) + (curr.softirq - prev.softirq) + (curr.steal - prev.steal))
@@ -58,7 +61,7 @@ def _compute_cpu_ratios(prev: CpuTicks, curr: CpuTicks) -> Tuple[float, float, f
     )
 
 
-def _compute_rate(curr: int, prev: Optional[int], elapsed: float) -> float:
+def _compute_rate(curr: int, prev: int | None, elapsed: float) -> float:
     """Compute non-negative bytes/sec, rebaselining cleanly on counter regression."""
     if prev is None or elapsed <= 0 or curr < prev:
         return 0.0
@@ -66,7 +69,7 @@ def _compute_rate(curr: int, prev: Optional[int], elapsed: float) -> float:
 
 
 def _utc_now_iso() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class MetricCollector:
@@ -75,7 +78,7 @@ class MetricCollector:
     def __init__(
         self,
         config: AgentConfig,
-        reader: Optional[LinuxProcReader] = None,
+        reader: LinuxProcReader | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.config = config
@@ -90,31 +93,31 @@ class MetricCollector:
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
-        self._thread: Optional[threading.Thread] = None
+        self._thread: threading.Thread | None = None
 
         # Previous counters for delta computation.
-        self._prev_ts: Optional[float] = None
-        self._prev_cpu: Optional[CpuStatSample] = None
-        self._prev_disk: Dict[str, DiskIoCounter] = {}
-        self._prev_net: Dict[str, Tuple[int, int]] = {}
-        self._prev_procs: Dict[int, ProcessSample] = {}
-        self._prev_procs_ts: Optional[float] = None
+        self._prev_ts: float | None = None
+        self._prev_cpu: CpuStatSample | None = None
+        self._prev_disk: dict[str, DiskIoCounter] = {}
+        self._prev_net: dict[str, tuple[int, int]] = {}
+        self._prev_procs: dict[int, ProcessSample] = {}
+        self._prev_procs_ts: float | None = None
 
         # Throttled hardware caches.
         self._last_gpu_ts: float = -1e9
-        self._cached_gpus: List[GpuReading] = []
+        self._cached_gpus: list[GpuReading] = []
         self._last_sensor_ts: float = -1e9
-        self._cached_sensors: List[SensorReading] = []
-        self._cached_cpu_temp: Optional[float] = None
-        self._cached_processes: List[Dict[str, Any]] = []
+        self._cached_sensors: list[SensorReading] = []
+        self._cached_cpu_temp: float | None = None
+        self._cached_processes: list[dict[str, Any]] = []
 
         # Cached serialized payloads.
-        self._latest_machine: Dict[str, Any] = {}
-        self._latest_update: Dict[str, Any] = {}
+        self._latest_machine: dict[str, Any] = {}
+        self._latest_update: dict[str, Any] = {}
 
         # Bounded subscriber queues for SSE streaming (None sentinel signals shutdown).
-        self._metric_subscribers: List[queue.Queue[Optional[str]]] = []
-        self._overview_subscribers: List[queue.Queue[Optional[str]]] = []
+        self._metric_subscribers: list[SubscriberQueue] = []
+        self._overview_subscribers: list[SubscriberQueue] = []
         self._last_overview_push_ts: float = 0.0
 
         # Take an immediate full baseline sample so requests never see empty state.
@@ -127,7 +130,7 @@ class MetricCollector:
     @property
     def is_active(self) -> bool:
         with self._lock:
-            return len(self._metric_subscribers) > 0
+            return bool(self._metric_subscribers)
 
     def start(self) -> None:
         """Start the background sampling thread (idempotent)."""
@@ -143,7 +146,6 @@ class MetricCollector:
         """Stop background sampling, wake all SSE subscribers, and release native handles."""
         self._stop_event.set()
         self._wake_event.set()
-        thread: Optional[threading.Thread]
         with self._lock:
             thread = self._thread
             for sub in list(self._metric_subscribers):
@@ -158,56 +160,54 @@ class MetricCollector:
 
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
-            active = self.is_active
-            wait_sec = self.config.interval if active else self.config.idle_interval
-            woken = self._wake_event.wait(timeout=wait_sec)
+            wait_sec = self.config.interval if self.is_active else self.config.idle_interval
+            if self._wake_event.wait(timeout=wait_sec):
+                self._wake_event.clear()
             if self._stop_event.is_set():
                 break
-            if woken:
-                self._wake_event.clear()
             try:
                 self.collect_once(full=self.is_active)
             except Exception:
                 LOGGER.exception("Unexpected error during metric collection tick")
 
-    def latest_machine_payload(self) -> Dict[str, Any]:
+    def latest_machine_payload(self) -> dict[str, Any]:
         with self._lock:
             return dict(self._latest_machine)
 
-    def latest_update_payload(self) -> Dict[str, Any]:
+    def latest_update_payload(self) -> dict[str, Any]:
         with self._lock:
             return dict(self._latest_update)
 
-    def subscribe_metrics(self) -> Tuple[str, queue.Queue[Optional[str]]]:
+    def subscribe_metrics(self) -> tuple[str, SubscriberQueue]:
         """Return (initial_snapshot_sse_json, live_update_queue) and wake sampler immediately."""
-        q: queue.Queue[Optional[str]] = queue.Queue(maxsize=4)
+        q: SubscriberQueue = queue.Queue(maxsize=4)
         with self._lock:
-            was_idle = len(self._metric_subscribers) == 0
+            was_idle = not self._metric_subscribers
             initial = json.dumps({"snapshot": [self._latest_update]}, separators=(",", ":"))
             self._metric_subscribers.append(q)
         if was_idle:
             self._wake_event.set()
         return initial, q
 
-    def unsubscribe_metrics(self, q: queue.Queue[Optional[str]]) -> None:
+    def unsubscribe_metrics(self, q: SubscriberQueue) -> None:
         with self._lock:
             if q in self._metric_subscribers:
                 self._metric_subscribers.remove(q)
 
-    def subscribe_overview(self) -> Tuple[str, queue.Queue[Optional[str]]]:
+    def subscribe_overview(self) -> tuple[str, SubscriberQueue]:
         """Return (initial_overview_snapshot_json, overview_update_queue)."""
-        q: queue.Queue[Optional[str]] = queue.Queue(maxsize=4)
+        q: SubscriberQueue = queue.Queue(maxsize=4)
         with self._lock:
             initial = json.dumps({"machines": [self._latest_machine], "hosts": []}, separators=(",", ":"))
             self._overview_subscribers.append(q)
         return initial, q
 
-    def unsubscribe_overview(self, q: queue.Queue[Optional[str]]) -> None:
+    def unsubscribe_overview(self, q: SubscriberQueue) -> None:
         with self._lock:
             if q in self._overview_subscribers:
                 self._overview_subscribers.remove(q)
 
-    def collect_once(self, full: Optional[bool] = None) -> Dict[str, Any]:
+    def collect_once(self, full: bool | None = None) -> dict[str, Any]:
         """Collect one telemetry tick, update caches, and broadcast to SSE clients.
 
         When full=False (idle mode), skips expensive /proc/<pid> process scans,
@@ -243,20 +243,22 @@ class MetricCollector:
         cpu_system = 0.0
         cpu_iowait = 0.0
         cpu_idle = 1.0
-        per_core_usage: List[float] = []
+        per_core_usage: list[float] = []
         if cpu_stat is not None:
             if self._prev_cpu is not None:
                 cpu_usage, cpu_user, cpu_system, cpu_iowait, cpu_idle = _compute_cpu_ratios(
                     self._prev_cpu.aggregate, cpu_stat.aggregate
                 )
                 if len(self._prev_cpu.per_core) == len(cpu_stat.per_core):
-                    for prev_c, curr_c in zip(self._prev_cpu.per_core, cpu_stat.per_core):
-                        per_core_usage.append(_compute_cpu_ratios(prev_c, curr_c)[0])
+                    per_core_usage = [
+                        _compute_cpu_ratios(prev_c, curr_c)[0]
+                        for prev_c, curr_c in zip(self._prev_cpu.per_core, cpu_stat.per_core, strict=True)
+                    ]
             else:
                 per_core_usage = [0.0 for _ in cpu_stat.per_core]
             self._prev_cpu = cpu_stat
 
-        cpu_entry: Dict[str, Any] = {
+        cpu_entry: dict[str, Any] = {
             "usage": cpu_usage,
             "user": cpu_user,
             "system": cpu_system,
@@ -275,11 +277,11 @@ class MetricCollector:
             cpu_entry["temperature"] = cpu_temp
 
         # GPU module.
-        gpu_module: Optional[Dict[str, Any]] = None
+        gpu_module: dict[str, Any] | None = None
         if self._cached_gpus:
             gpu_module = {}
             for g in self._cached_gpus:
-                entry: Dict[str, Any] = {
+                entry: dict[str, Any] = {
                     "name": g.name,
                     "utilization": round(g.utilization, 4),
                 }
@@ -298,8 +300,8 @@ class MetricCollector:
                 gpu_module[g.id] = entry
 
         # Memory module.
-        ram_module: Optional[Dict[str, Any]] = None
-        ram_pct_str: Optional[str] = None
+        ram_module: dict[str, Any] | None = None
+        ram_pct_str: str | None = None
         if mem is not None:
             ram_module = {
                 "total": mem.total,
@@ -317,10 +319,10 @@ class MetricCollector:
                 ram_pct_str = f"{round((mem.used / mem.total) * 100)}%"
 
         # Disk module (capacity + real-time I/O rates).
-        disk_module: Dict[str, Any] = {}
-        hardware_disks: List[Dict[str, Any]] = []
+        disk_module: dict[str, Any] = {}
+        hardware_disks: list[dict[str, Any]] = []
         for m in mounts:
-            disk_entry: Dict[str, Any] = {
+            disk_entry: dict[str, Any] = {
                 "name": m.device,
                 "mountPaths": [m.mount_point],
                 "fileSystem": m.fs_type,
@@ -342,14 +344,14 @@ class MetricCollector:
         self._prev_disk = diskstats
 
         # Network module.
-        network_module: Dict[str, Any] = {}
-        next_net: Dict[str, Tuple[int, int]] = {}
+        network_module: dict[str, Any] = {}
+        next_net: dict[str, tuple[int, int]] = {}
         for iface in net_counters:
             prev_pair = self._prev_net.get(iface.name)
             rx_rate = _compute_rate(iface.rx_bytes, prev_pair[0] if prev_pair else None, elapsed)
             tx_rate = _compute_rate(iface.tx_bytes, prev_pair[1] if prev_pair else None, elapsed)
             next_net[iface.name] = (iface.rx_bytes, iface.tx_bytes)
-            net_entry: Dict[str, Any] = {
+            net_entry: dict[str, Any] = {
                 "interface": iface.name,
                 "rxBytesPerSec": rx_rate,
                 "txBytesPerSec": tx_rate,
@@ -385,7 +387,7 @@ class MetricCollector:
         processes_payload = self._cached_processes
 
         # System summary metrics.
-        system_metrics: Dict[str, Any] = {
+        system_metrics: dict[str, Any] = {
             "kernel": self._static.kernel,
             "hostname": self._static.hostname,
         }
@@ -395,7 +397,7 @@ class MetricCollector:
             system_metrics["processesTotal"] = loadavg.procs_total
             system_metrics["processesRunning"] = loadavg.procs_running
 
-        modules: Dict[str, Any] = {
+        modules: dict[str, Any] = {
             "cpu": {"0": cpu_entry},
             "system": system_metrics,
         }
@@ -412,17 +414,17 @@ class MetricCollector:
         if processes_payload:
             modules["processes"] = processes_payload
 
-        preview: Dict[str, Any] = {"cpu": f"{round(cpu_usage * 100)}%"}
+        preview: dict[str, Any] = {"cpu": f"{round(cpu_usage * 100)}%"}
         if ram_pct_str is not None:
             preview["ram"] = ram_pct_str
 
-        update_payload: Dict[str, Any] = {
+        update_payload: dict[str, Any] = {
             "machineID": self.config.machine_id,
             "preview": preview,
             "modules": modules,
         }
 
-        machine_payload: Dict[str, Any] = {
+        machine_payload: dict[str, Any] = {
             "id": self.config.machine_id,
             "name": self.config.machine_name,
             "online": True,
@@ -466,14 +468,14 @@ class MetricCollector:
 
         return update_payload
 
-    def _collect_top_processes(self, now: float) -> List[Dict[str, Any]]:
+    def _collect_top_processes(self, now: float) -> list[dict[str, Any]]:
         curr_procs = self.reader.read_processes()
         clk_tck = max(1, self.reader.clock_ticks)
         max_gap = max(10.0, self.config.interval * 5.0)
         proc_elapsed = (now - self._prev_procs_ts) if self._prev_procs_ts is not None else 0.0
         use_prev = 0.0 < proc_elapsed <= max_gap
 
-        ranked: List[Tuple[float, int, ProcessSample]] = []
+        ranked: list[tuple[float, int, ProcessSample]] = []
         for pid, proc in curr_procs.items():
             prev = self._prev_procs.get(pid) if use_prev else None
             cpu_pct = 0.0
@@ -498,7 +500,7 @@ class MetricCollector:
         ]
 
     @staticmethod
-    def _push_nonblocking(q: queue.Queue[Optional[str]], item: Optional[str]) -> None:
+    def _push_nonblocking(q: SubscriberQueue, item: str | None) -> None:
         try:
             q.put_nowait(item)
         except queue.Full:

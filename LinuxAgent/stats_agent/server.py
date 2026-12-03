@@ -17,7 +17,7 @@ import logging
 import queue
 import ssl
 import urllib.parse
-from typing import Any, Optional, Tuple
+from typing import Any, override
 
 from . import __version__
 from .collector import MetricCollector
@@ -37,7 +37,7 @@ class StatsAgentHTTPServer(http.server.ThreadingHTTPServer):
 
     def __init__(
         self,
-        server_address: Tuple[str, int],
+        server_address: tuple[str, int],
         config: AgentConfig,
         collector: MetricCollector,
     ) -> None:
@@ -57,6 +57,7 @@ class StatsAgentRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server: StatsAgentHTTPServer  # type: ignore[assignment]
 
+    @override
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         LOGGER.debug("%s - %s", self.address_string(), format % args)
 
@@ -67,7 +68,7 @@ class StatsAgentRequestHandler(http.server.BaseHTTPRequestHandler):
         header = self.headers.get("Authorization", "")
         if not header.startswith("Bearer "):
             return False
-        provided = header[7:].strip()
+        provided = header.removeprefix("Bearer ").strip()
         return hmac.compare_digest(provided, expected)
 
     def _send_json(self, status: int, payload: Any) -> None:
@@ -87,10 +88,8 @@ class StatsAgentRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
 
-    def _write_sse_frame(self, data: str, event: Optional[str] = None) -> None:
-        lines = []
-        if event:
-            lines.append(f"event: {event}\n")
+    def _write_sse_frame(self, data: str, event: str | None = None) -> None:
+        lines = [f"event: {event}\n"] if event else []
         lines.append(f"data: {data}\n\n")
         self.wfile.write("".join(lines).encode("utf-8"))
         self.wfile.flush()
@@ -104,42 +103,32 @@ class StatsAgentRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(401, {"error": "unauthorized"})
             return
 
-        parsed = urllib.parse.urlsplit(self.path)
-        path = parsed.path.rstrip("/") or "/"
-
-        if path in ("/health", "/v1/health"):
-            info = self.server.collector.static_info
-            self._send_json(
-                200,
-                {
-                    "status": "ok",
-                    "version": __version__,
-                    "machineID": self.server.agent_config.machine_id,
-                    "name": self.server.agent_config.machine_name,
-                    "platform": "linux",
-                    "os": f"{info.os_name} {info.os_version}".strip(),
-                    "kernel": info.kernel,
-                },
-            )
-            return
-
-        if path == "/v1/machine":
-            self._send_json(200, [self.server.collector.latest_machine_payload()])
-            return
-
-        if path == "/v1/metrics":
-            self._send_json(200, self.server.collector.latest_update_payload())
-            return
-
-        if path == "/v1/overview/sse":
-            self._serve_overview_sse()
-            return
-
-        if path == "/v1/machine/sse":
-            self._serve_machine_sse()
-            return
-
-        self._send_json(404, {"error": "not_found"})
+        path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
+        match path:
+            case "/health" | "/v1/health":
+                info = self.server.collector.static_info
+                self._send_json(
+                    200,
+                    {
+                        "status": "ok",
+                        "version": __version__,
+                        "machineID": self.server.agent_config.machine_id,
+                        "name": self.server.agent_config.machine_name,
+                        "platform": "linux",
+                        "os": f"{info.os_name} {info.os_version}".strip(),
+                        "kernel": info.kernel,
+                    },
+                )
+            case "/v1/machine":
+                self._send_json(200, [self.server.collector.latest_machine_payload()])
+            case "/v1/metrics":
+                self._send_json(200, self.server.collector.latest_update_payload())
+            case "/v1/overview/sse":
+                self._serve_overview_sse()
+            case "/v1/machine/sse":
+                self._serve_machine_sse()
+            case _:
+                self._send_json(404, {"error": "not_found"})
 
     def _serve_overview_sse(self) -> None:
         collector = self.server.collector

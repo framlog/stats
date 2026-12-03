@@ -2,8 +2,8 @@
 
 Design notes (APOSD):
 - Single deep module responsible for resolving configuration from CLI flags,
-  environment variables, optional JSON config file, and sane defaults.
-- Callers receive an immutable AgentConfig with all invariants validated.
+  environment variables, optional TOML/JSON config file, and sane defaults.
+- Callers receive an immutable, slotted AgentConfig with all invariants validated.
 """
 
 from __future__ import annotations
@@ -11,10 +11,12 @@ from __future__ import annotations
 import json
 import os
 import socket
+import tomllib
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any
 
 
 DEFAULT_HOST = "127.0.0.1"
@@ -27,7 +29,7 @@ DEFAULT_TOP_PROCESSES = 8
 DEFAULT_STATE_DIR = Path.home() / ".local" / "share" / "stats-agent"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AgentConfig:
     """Validated, immutable runtime configuration for the Linux monitoring agent."""
 
@@ -38,11 +40,11 @@ class AgentConfig:
     gpu_interval: float = DEFAULT_GPU_INTERVAL
     sensor_interval: float = DEFAULT_SENSOR_INTERVAL
     top_processes: int = DEFAULT_TOP_PROCESSES
-    token: Optional[str] = None
+    token: str | None = None
     machine_id: str = ""
     machine_name: str = ""
-    tls_cert: Optional[str] = None
-    tls_key: Optional[str] = None
+    tls_cert: str | None = None
+    tls_key: str | None = None
     enable_gpu: bool = True
     enable_processes: bool = True
     enable_sensors: bool = True
@@ -52,7 +54,7 @@ class AgentConfig:
 
 
 def resolve_machine_id(
-    explicit_id: Optional[str] = None,
+    explicit_id: str | None = None,
     etc_root: str = "/etc",
     state_dir: Path = DEFAULT_STATE_DIR,
 ) -> str:
@@ -90,37 +92,47 @@ def resolve_machine_id(
 
 
 def _parse_bool(value: Any, default: bool) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    text = str(value).strip().lower()
-    if text in ("1", "true", "yes", "on"):
-        return True
-    if text in ("0", "false", "no", "off"):
-        return False
-    return default
+    match value:
+        case None:
+            return default
+        case bool():
+            return value
+        case int() | float():
+            return bool(value)
+        case str():
+            match value.strip().lower():
+                case "1" | "true" | "yes" | "on":
+                    return True
+                case "0" | "false" | "no" | "off":
+                    return False
+                case _:
+                    return default
+        case _:
+            return default
 
 
-def _load_json_file(path: Optional[str]) -> dict[str, Any]:
+def _load_config_file(path: str | None) -> dict[str, Any]:
     if not path:
         return {}
-    with open(path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
+    file_path = Path(path)
+    if file_path.suffix.lower() == ".toml":
+        with file_path.open("rb") as fh:
+            data = tomllib.load(fh)
+    else:
+        with file_path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
     if not isinstance(data, dict):
-        raise ValueError(f"Config file must contain a JSON object: {path}")
+        raise ValueError(f"Config file must contain a mapping/object: {path}")
     return data
 
 
 def load_config(
-    cli_overrides: Optional[Mapping[str, Any]] = None,
-    env: Optional[Mapping[str, str]] = None,
-    config_path: Optional[str] = None,
+    cli_overrides: Mapping[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+    config_path: str | None = None,
     state_dir: Path = DEFAULT_STATE_DIR,
 ) -> AgentConfig:
-    """Merge config_file < environment < CLI overrides into a validated AgentConfig."""
+    """Merge config_file (TOML/JSON) < environment < CLI overrides into a validated AgentConfig."""
     env_map = env if env is not None else os.environ
     cli_map = cli_overrides or {}
 
@@ -129,7 +141,7 @@ def load_config(
         or cli_map.get("config")
         or env_map.get("STATS_AGENT_CONFIG")
     )
-    file_cfg = _load_json_file(resolved_config_path)
+    file_cfg = _load_config_file(resolved_config_path)
 
     def pick(key: str, env_key: str, default: Any) -> Any:
         if key in cli_map and cli_map[key] is not None:
