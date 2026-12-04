@@ -223,7 +223,14 @@ private class DirectNodesSettingsView: ScrollableStackView {
     private let urlField = NSTextField()
     private let tokenField = NSSecureTextField()
     private let groupField = NSTextField()
-    private let statusLabel = LabelField("", size: 11)
+    private let statusLabel: NSTextField = {
+        let field = NSTextField(labelWithString: "")
+        field.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        field.textColor = .secondaryLabelColor
+        field.maximumNumberOfLines = 1
+        field.lineBreakMode = .byTruncatingTail
+        return field
+    }()
     private let saveButton = NSButton()
     private let cancelButton = NSButton()
     private let testButton = NSButton()
@@ -276,9 +283,6 @@ private class DirectNodesSettingsView: ScrollableStackView {
         self.saveButton.target = self
         self.saveButton.action = #selector(self.saveNode)
         
-        self.statusLabel.textColor = .secondaryLabelColor
-        self.statusLabel.lineBreakMode = .byTruncatingTail
-        
         let actionRow = NSStackView(views: [self.statusLabel, NSView(), self.testButton, self.cancelButton, self.saveButton])
         actionRow.orientation = .horizontal
         actionRow.alignment = .centerY
@@ -294,13 +298,11 @@ private class DirectNodesSettingsView: ScrollableStackView {
     }
     
     private func buildHintSection() -> PreferencesSection {
-        let hint = LabelField(
-            localizedString("Run LinuxAgent/install.sh on your Linux machine, or forward port 9108 over SSH (-L 9108:127.0.0.1:9108)."),
-            size: 11
+        let hint = NSTextField(
+            wrappingLabelWithString: localizedString("Run LinuxAgent/install.sh on your Linux machine, or forward port 9108 over SSH (-L 9108:127.0.0.1:9108).")
         )
+        hint.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         hint.textColor = .secondaryLabelColor
-        hint.maximumNumberOfLines = 0
-        hint.cell?.usesSingleLineMode = false
         return PreferencesSection(title: localizedString("Linux Agent"), [hint])
     }
     
@@ -351,16 +353,14 @@ private class DirectNodesSettingsView: ScrollableStackView {
         }
         let dot = DotView(color: dotColor)
         
-        let titleField = TextView()
-        titleField.stringValue = node.displayName
+        let titleField = NSTextField(labelWithString: node.displayName)
         titleField.font = NSFont.systemFont(ofSize: 12, weight: .regular)
         
         var subtitleParts = [node.url]
         if let group = node.normalizedGroup {
             subtitleParts.append(group)
         }
-        let subtitleField = TextView()
-        subtitleField.stringValue = subtitleParts.joined(separator: " · ")
+        let subtitleField = NSTextField(labelWithString: subtitleParts.joined(separator: " · "))
         subtitleField.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         subtitleField.textColor = .secondaryLabelColor
         

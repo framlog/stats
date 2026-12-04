@@ -344,7 +344,7 @@ private class GroupView: NSStackView {
     public let id: String
     public var sizeCallback: (() -> Void)?
     
-    private var titleLabel: LabelField?
+    private var titleLabel: NSTextField?
     private var header: NSStackView?
     private let statusDot = DotView(color: .tertiaryLabelColor)
     private let chevron = NSImageView()
@@ -385,10 +385,12 @@ private class GroupView: NSStackView {
             header.translatesAutoresizingMaskIntoConstraints = false
             header.setHuggingPriority(NSLayoutConstraint.Priority(500), for: .vertical)
             
-            let label = LabelField(title)
-            label.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-            label.textColor = .secondaryLabelColor
-            label.alignment = .left
+            let label = makePopupLabel(
+                title,
+                font: .systemFont(ofSize: 11, weight: .semibold),
+                color: .secondaryLabelColor,
+                alignment: .left
+            )
             self.titleLabel = label
             
             self.chevron.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
@@ -507,17 +509,19 @@ private class RemoteItemView: NSStackView {
     public var sizeCallback: (() -> Void)?
     
     private let dot = DotView(color: .tertiaryLabelColor)
-    private var labelField: LabelField = LabelField()
-    private let subtitleField: LabelField = LabelField("", size: 9)
+    private let labelField: NSTextField = makePopupLabel(font: .systemFont(ofSize: 11.5, weight: .medium), color: .labelColor)
+    private let subtitleField: NSTextField = makePopupLabel(font: .systemFont(ofSize: 10, weight: .regular), color: .tertiaryLabelColor)
     private let chevron = NSImageView()
     
     private lazy var cpu = RemoteUsageView(symbol: "cpu", title: localizedString("CPU"))
     private lazy var ram = RemoteUsageView(symbol: "memorychip", title: localizedString("RAM"), zones: (0.8, 0.95))
     private lazy var gpu = RemoteUsageView(symbol: "tv", title: localizedString("GPU"))
     private lazy var disk = RemoteUsageView(symbol: "internaldrive", title: localizedString("Disk"))
-    private lazy var summaryStrip: LabelField = {
-        let field = LabelField("", size: 9)
-        field.textColor = .secondaryLabelColor
+    private lazy var summaryStrip: NSTextField = {
+        let field = makePopupLabel(
+            font: .monospacedDigitSystemFont(ofSize: 10, weight: .regular),
+            color: .secondaryLabelColor
+        )
         field.isHidden = true
         return field
     }()
@@ -566,9 +570,7 @@ private class RemoteItemView: NSStackView {
             
             self.dot.setColor(item.status ? .systemGreen : .systemRed)
             self.labelField.stringValue = item.name
-            self.labelField.textColor = .labelColor
-            self.labelField.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-            self.subtitleField.textColor = .tertiaryLabelColor
+            self.subtitleField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             
             self.chevron.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
             self.chevron.contentTintColor = .secondaryLabelColor
@@ -732,8 +734,14 @@ private class RemoteItemView: NSStackView {
         if let net = modules.totalNetworkSpeed {
             parts.append("↓\(RemoteFormat.speed(net.rx)) ↑\(RemoteFormat.speed(net.tx))")
         }
-        self.summaryStrip.stringValue = parts.joined(separator: "  ·  ")
-        self.summaryStrip.isHidden = parts.isEmpty
+        let text = parts.joined(separator: "  ·  ")
+        if self.summaryStrip.stringValue != text {
+            self.summaryStrip.stringValue = text
+        }
+        let hidden = parts.isEmpty
+        if self.summaryStrip.isHidden != hidden {
+            self.summaryStrip.isHidden = hidden
+        }
     }
     
     public func setLast(_ isLast: Bool) {
@@ -983,7 +991,7 @@ private class RemoteMachineDetailsView: NSStackView {
 }
 
 private class DetailsSection: NSStackView {
-    private let headerLabel: LabelField
+    private let headerLabel: NSTextField
     private let rowsStack: NSStackView = {
         let stack = NSStackView()
         stack.orientation = .vertical
@@ -996,7 +1004,11 @@ private class DetailsSection: NSStackView {
     private var rowViews: [DetailsKeyValueRow] = []
     
     public init(title: String) {
-        self.headerLabel = LabelField(title, size: 9.5)
+        self.headerLabel = makePopupLabel(
+            title,
+            font: .systemFont(ofSize: 10, weight: .semibold),
+            color: .tertiaryLabelColor
+        )
         super.init(frame: .zero)
         
         self.orientation = .vertical
@@ -1004,9 +1016,6 @@ private class DetailsSection: NSStackView {
         self.alignment = .leading
         self.spacing = 3
         self.translatesAutoresizingMaskIntoConstraints = false
-        
-        self.headerLabel.font = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
-        self.headerLabel.textColor = .tertiaryLabelColor
         
         self.addArrangedSubview(self.headerLabel)
         self.addArrangedSubview(self.rowsStack)
@@ -1053,12 +1062,21 @@ private class DetailsSection: NSStackView {
 }
 
 private class DetailsKeyValueRow: NSStackView {
-    private let keyField: LabelField
-    private let valueField: ValueField
+    private let keyField: NSTextField
+    private let valueField: NSTextField
     
     public init(key: String, value: String) {
-        self.keyField = LabelField(key, size: 10)
-        self.valueField = ValueField(value, size: 10)
+        self.keyField = makePopupLabel(
+            key,
+            font: .systemFont(ofSize: 10, weight: .regular),
+            color: .secondaryLabelColor
+        )
+        self.valueField = makePopupLabel(
+            value,
+            font: .monospacedDigitSystemFont(ofSize: 10, weight: .regular),
+            color: .labelColor,
+            alignment: .trailing
+        )
         super.init(frame: .zero)
         
         self.orientation = .horizontal
@@ -1067,10 +1085,7 @@ private class DetailsKeyValueRow: NSStackView {
         self.spacing = 4
         self.translatesAutoresizingMaskIntoConstraints = false
         
-        self.keyField.textColor = .secondaryLabelColor
         self.keyField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        self.valueField.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
-        self.valueField.textColor = .labelColor
         self.valueField.setContentHuggingPriority(.required, for: .horizontal)
         self.valueField.setContentCompressionResistancePriority(.required, for: .horizontal)
         
@@ -1095,7 +1110,10 @@ private class DetailsKeyValueRow: NSStackView {
 
 private class RemoteUsageView: NSStackView {
     private let zones: colorZones
-    private let label = TextView()
+    private let label: NSTextField = makePopupLabel(
+        font: .monospacedDigitSystemFont(ofSize: 10, weight: .regular),
+        color: .secondaryLabelColor
+    )
     private let bar = BarChartView(horizontal: true)
     
     public init(symbol: String, title: String, zones: colorZones = (0.6, 0.8)) {
@@ -1113,9 +1131,6 @@ private class RemoteUsageView: NSStackView {
         icon.contentTintColor = .secondaryLabelColor
         self.toolTip = title
         
-        self.label.usesSingleLineMode = true
-        self.label.font = NSFont.systemFont(ofSize: 10, weight: .regular)
-        self.label.textColor = .secondaryLabelColor
         self.label.setContentHuggingPriority(.required, for: .horizontal)
         
         let height = self.bar.heightAnchor.constraint(equalToConstant: 4)
@@ -1166,4 +1181,20 @@ private class RemoteSeparator: NSView {
     public override func updateLayer() {
         self.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.05).cgColor
     }
+}
+
+private func makePopupLabel(
+    _ text: String = "",
+    font: NSFont,
+    color: NSColor = .labelColor,
+    alignment: NSTextAlignment = .natural
+) -> NSTextField {
+    let field = NSTextField(labelWithString: text)
+    field.font = font
+    field.textColor = color
+    field.alignment = alignment
+    field.maximumNumberOfLines = 1
+    field.lineBreakMode = .byTruncatingTail
+    field.cell?.truncatesLastVisibleLine = true
+    return field
 }
