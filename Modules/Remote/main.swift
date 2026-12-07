@@ -87,11 +87,7 @@ public struct RemoteMachine: Codable {
     }
     
     internal func diskUsage(in modules: RemoteModules?) -> Double? {
-        guard let disks = modules?.disk ?? self.modules?.disk else { return nil }
-        if let id = self.rootDiskID(in: modules), let usage = disks[id]?.usage {
-            return usage
-        }
-        return disks.keys.sorted().lazy.compactMap { disks[$0]?.usage }.first
+        return modules?.totalDiskUsage ?? self.modules?.totalDiskUsage
     }
 }
 
@@ -173,6 +169,19 @@ public struct RemoteModules: Codable {
             }
         }
         return found ? (rx, tx) : nil
+    }
+    
+    public var totalDiskUsage: Double? {
+        guard let disks = self.disk, !disks.isEmpty else { return nil }
+        var totalUsed: Double = 0
+        var totalCapacity: Double = 0
+        for item in disks.values {
+            guard let total = item.total, total > 0, let used = item.effectiveUsed else { continue }
+            totalUsed += used
+            totalCapacity += total
+        }
+        guard totalCapacity > 0 else { return nil }
+        return totalUsed / totalCapacity
     }
     
     public var totalDiskIO: (read: Double, write: Double)? {
@@ -360,9 +369,14 @@ public struct RemoteDiskModule: Codable {
         self.writeBytesPerSec = writeBytesPerSec
     }
     
-    public var usage: Double? {
+    internal var effectiveUsed: Double? {
         guard let total = self.total, total > 0, let used = self.used ?? self.free.map({ total - $0 }),
               (0...total).contains(used) else { return nil }
+        return used
+    }
+    
+    public var usage: Double? {
+        guard let total = self.total, total > 0, let used = self.effectiveUsed else { return nil }
         return used / total
     }
     

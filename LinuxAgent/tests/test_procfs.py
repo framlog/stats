@@ -3,6 +3,8 @@
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from stats_agent.procfs import (
     LinuxProcReader,
@@ -189,6 +191,36 @@ class ProcfsParserTests(unittest.TestCase):
             self.assertAlmostEqual(gpus[0].utilization, 0.37)
             self.assertEqual(gpus[0].temperature, 51.0)
             self.assertEqual(gpus[0].power_watts, 32.5)
+
+    def test_read_mounts_filters_efi_and_deduplicates_devices(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = root / "proc"
+            proc.mkdir(parents=True)
+            (proc / "mounts").write_text(
+                "\n".join(
+                    [
+                        "/dev/nvme0n1p6 / ext4 rw 0 0",
+                        "/dev/nvme0n1p6 /var/bind-dup ext4 rw 0 0",
+                        "/dev/nvme0n1p1 /boot/efi vfat rw 0 0",
+                        "/dev/nvme0n1p1 /efi vfat rw 0 0",
+                        "/dev/nvme0n1p7 /home ext4 rw 0 0",
+                        "tmpfs /tmp tmpfs rw 0 0",
+                        "/dev/loop0 /snap/core22 squashfs ro 0 0",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            fake_stat = SimpleNamespace(f_blocks=1000, f_frsize=4096, f_bfree=600, f_bavail=550)
+            reader = LinuxProcReader(proc_root=str(proc), sys_root=str(root / "sys"), etc_root=str(root / "etc"))
+            with patch("stats_agent.procfs.os.path.realpath", side_effect=lambda p: p), patch(
+                "stats_agent.procfs.os.statvfs", return_value=fake_stat
+            ):
+                mounts = reader.read_mounts()
+            self.assertEqual([m.mount_point for m in mounts], ["/", "/home"])
+            self.assertEqual(mounts[0].total, 1000 * 4096)
+            self.assertEqual(mounts[0].used, 400 * 4096)
 
 
 if __name__ == "__main__":

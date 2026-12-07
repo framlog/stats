@@ -197,4 +197,22 @@ class RemoteTests: XCTestCase {
         XCTAssertEqual(RemoteFormat.percent(0.426), "43%")
         XCTAssertEqual(RemoteFormat.percent(nil), "—")
     }
+    
+    func testTotalDiskUsageAggregation() {
+        let modules = RemoteModules(
+            disk: [
+                "/": RemoteDiskModule(mountPaths: ["/"], total: 60, used: 30),
+                "/home": RemoteDiskModule(mountPaths: ["/home"], total: 1000, free: 600),
+                "/invalid": RemoteDiskModule(mountPaths: ["/invalid"], total: 0, used: 10),
+                "/corrupt": RemoteDiskModule(mountPaths: ["/corrupt"], total: 100, used: 150)
+            ]
+        )
+        let machine = RemoteMachine(id: "linux-1", name: "dev", online: true, modules: modules, origin: .direct)
+        
+        let expected = (30.0 + 400.0) / (60.0 + 1000.0)
+        XCTAssertEqual(modules.totalDiskUsage ?? -1, expected, accuracy: 0.0001)
+        XCTAssertEqual(machine.diskUsage(in: modules) ?? -1, expected, accuracy: 0.0001)
+        // Partial SSE update without disk payload falls back to machine snapshot modules.
+        XCTAssertEqual(machine.diskUsage(in: RemoteModules()) ?? -1, expected, accuracy: 0.0001)
+    }
 }

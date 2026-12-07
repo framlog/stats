@@ -869,7 +869,10 @@ class LinuxProcReader:
             if not device.startswith("/") and fs_type not in NETWORK_FILESYSTEMS:
                 continue
             mount_point = _unescape_mount_path(raw_mount)
-            if mount_point.startswith(("/snap/", "/var/lib/docker/", "/run/docker/", "/proc/", "/sys/")):
+            if (
+                mount_point in ("/boot/efi", "/efi")
+                or mount_point.startswith(("/boot/efi/", "/efi/", "/snap/", "/var/lib/docker/", "/run/docker/", "/proc/", "/sys/"))
+            ):
                 continue
 
             canonical_dev = os.path.realpath(device) if device.startswith("/") else device
